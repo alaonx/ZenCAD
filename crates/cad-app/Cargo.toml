@@ -1,0 +1,19 @@
+[package]
+name = "cad-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zencad"
+path = "src/main.rs"
+
+[dependencies]
+cad-core = { path = "../cad-core" }
+cad-render = { path = "../cad-render" }
+cad-export = { path = "../cad-export" }
+eframe = { version = "0.35.0", default-features = false, features = ["wgpu_no_default_features", "default_fonts"] }
+rfd = "0.18"
+arboard = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

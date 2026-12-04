@@ -1,0 +1,12 @@
+[package]
+name = "cad-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cad-core = { path = "../cad-core" }
+cad-render = { path = "../cad-render" }
+pdf-writer = "0.15"
+ab_glyph = "0.2"
+thiserror = "2"
