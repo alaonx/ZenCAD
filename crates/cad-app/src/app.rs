@@ -19,8 +19,12 @@ use eframe::egui_wgpu;
 use eframe::wgpu;
 
 use crate::canvas::{
-    arrange_boards_grid, fit_camera_to_all, fit_camera_to_board, next_board_placement,
-    CanvasCamera, DrawingBoard,
+    arrange_boards_grid, arrange_new_batch_beside, arrange_subset_in_place, fit_camera_to_all,
+    fit_camera_to_board, next_board_placement, BoardContent, CanvasCamera, DrawingBoard,
+};
+use crate::media::{
+    is_cad_extension, is_image_extension, is_pdf_extension, is_supported_board_file,
+    load_image_file, load_pdf_file, render_pdf_page, RasterAsset, RasterKind, RasterPageData,
 };
 use crate::shell_ext::sync_native_titlebar_theme;
 use crate::single_instance::SingleInstanceGuard;
@@ -105,9 +109,27 @@ struct HighlightBox {
 }
 
 enum BgMessage {
-    Loaded {
+    CadLoaded {
+        load_seq: u64,
         asset: Arc<DrawingAsset>,
         restore: Option<BoardSnapshot>,
+    },
+    RasterLoaded {
+        load_seq: u64,
+        asset: RasterAsset,
+        initial_page: usize,
+        page_data: RasterPageData,
+        restore: Option<BoardSnapshot>,
+    },
+    PdfPageReady {
+        board_id: u64,
+        page_idx: usize,
+        page_data: RasterPageData,
+    },
+    PdfPageFailed {
+        board_id: u64,
+        page_idx: usize,
+        err: String,
     },
     Failed(PathBuf, String),
 }
@@ -171,10 +193,13 @@ pub struct CadViewerApp {
     pending_gpu_removals: Vec<u64>,
     cjk_font: Option<Arc<FontVec>>,
 
-    // 后台解析通道
+    // 后台解析通道与入场保序自动排版批次状态
     bg_tx: Sender<BgMessage>,
     bg_rx: Receiver<BgMessage>,
     loading_count: usize,
+    next_load_seq: u64,
+    pending_batch_ids: Vec<u64>,
+    pending_batch_from_empty: bool,
 
     // 视图与交互状态
     tool: ToolMode,
@@ -187,8 +212,12 @@ pub struct CadViewerApp {
     show_search_panel: bool,
     layer_filter: String,
 
-    // 拖拽画板移动
+    // 拖拽画板移动与多选框选
     dragging_board: Option<(u64, [f64; 2])>,
+    selected_boards: Vec<u64>,
+    marquee_drag_start: Option<Pos2>,
+    marquee_base_selection: Vec<u64>,
+    show_clear_all_dialog: bool,
 
     // 测量与捕捉状态
     hover_world_coord: Option<(String, [f64; 2])>,
@@ -282,6 +311,9 @@ impl CadViewerApp {
             bg_tx,
             bg_rx,
             loading_count: 0,
+            next_load_seq: 1,
+            pending_batch_ids: Vec::new(),
+            pending_batch_from_empty: false,
             tool: ToolMode::Select,
             dark_theme,
             monochrome_preview: false,
@@ -292,6 +324,10 @@ impl CadViewerApp {
             show_search_panel: false,
             layer_filter: String::new(),
             dragging_board: None,
+            selected_boards: Vec::new(),
+            marquee_drag_start: None,
+            marquee_base_selection: Vec::new(),
+            show_clear_all_dialog: false,
             hover_world_coord: None,
             hover_snap: None,
             measure_dist: None,
@@ -386,20 +422,109 @@ impl CadViewerApp {
 
     fn spawn_load_file(&mut self, ctx: &egui::Context, file: PathBuf, restore: Option<BoardSnapshot>) {
         self.loading_count += 1;
+        let load_seq = self.next_load_seq;
+        self.next_load_seq += 1;
         let tx = self.bg_tx.clone();
         let ctx_clone = ctx.clone();
         let opts = self.current_load_options();
         std::thread::spawn(move || {
-            let msg = match load_drawing_with_options(&file, &opts) {
-                Ok(asset) => BgMessage::Loaded {
-                    asset: Arc::new(asset),
-                    restore,
-                },
-                Err(e) => BgMessage::Failed(file, e.to_string()),
+            let ext = file
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let msg = if is_pdf_extension(&ext) {
+                let init_page = restore.as_ref().map(|r| r.active_space).unwrap_or(0);
+                match load_pdf_file(&file, init_page) {
+                    Ok((asset, actual_page, page_data)) => BgMessage::RasterLoaded {
+                        load_seq,
+                        asset,
+                        initial_page: actual_page,
+                        page_data,
+                        restore,
+                    },
+                    Err(e) => BgMessage::Failed(file, e),
+                }
+            } else if is_image_extension(&ext) {
+                match load_image_file(&file) {
+                    Ok((asset, page_data)) => BgMessage::RasterLoaded {
+                        load_seq,
+                        asset,
+                        initial_page: 0,
+                        page_data,
+                        restore,
+                    },
+                    Err(e) => BgMessage::Failed(file, e),
+                }
+            } else if is_cad_extension(&ext) || ext.is_empty() {
+                match load_drawing_with_options(&file, &opts) {
+                    Ok(asset) => BgMessage::CadLoaded {
+                        load_seq,
+                        asset: Arc::new(asset),
+                        restore,
+                    },
+                    Err(e) => BgMessage::Failed(file, e.to_string()),
+                }
+            } else {
+                BgMessage::Failed(file, format!("不支持的文件格式: .{}", ext))
             };
             let _ = tx.send(msg);
             ctx_clone.request_repaint();
         });
+    }
+
+    fn spawn_render_pdf_page(
+        &mut self,
+        ctx: &egui::Context,
+        board_id: u64,
+        path: PathBuf,
+        page_idx: usize,
+    ) {
+        let tx = self.bg_tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let msg = match render_pdf_page(&path, page_idx) {
+                Ok(page_data) => BgMessage::PdfPageReady {
+                    board_id,
+                    page_idx,
+                    page_data,
+                },
+                Err(err) => BgMessage::PdfPageFailed {
+                    board_id,
+                    page_idx,
+                    err,
+                },
+            };
+            let _ = tx.send(msg);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn switch_pdf_page(&mut self, ctx: &egui::Context, bi: usize, target_page: usize) {
+        let Some(board) = self.boards.get_mut(bi) else {
+            return;
+        };
+        let board_id = board.id;
+        let Some(r) = board.as_raster_mut() else {
+            return;
+        };
+        if r.asset.kind != RasterKind::Pdf {
+            return;
+        }
+        let max_page = r.asset.page_count().saturating_sub(1);
+        let page_idx = target_page.min(max_page);
+        r.active_page = page_idx;
+        if r.pages.contains_key(&page_idx) {
+            r.loading_page = None;
+            return;
+        }
+        if r.loading_page == Some(page_idx) {
+            return;
+        }
+        if let Some(path) = r.asset.path.clone() {
+            r.loading_page = Some(page_idx);
+            self.spawn_render_pdf_page(ctx, board_id, path, page_idx);
+        }
     }
 
     fn enqueue_paths(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
@@ -418,8 +543,16 @@ impl CadViewerApp {
             collect_supported_files(&p, &mut files);
         }
         if files.is_empty() {
-            self.status_toast = Some("未发现受支持的 DWG / DXF / .zencad 文件".to_string());
+            self.status_toast =
+                Some("未发现受支持的 DWG / DXF / PDF / 图片或 .zencad 文件".to_string());
             return;
+        }
+        // 单次批量拖入/多选的文件按文件名自然排序，分次拖入则自然保持先后进入顺序
+        if files.len() > 1 {
+            files.sort_by(|a, b| natural_path_cmp(a, b));
+        }
+        if self.loading_count == 0 && self.pending_batch_ids.is_empty() {
+            self.pending_batch_from_empty = self.boards.is_empty();
         }
         for file in files {
             self.spawn_load_file(ctx, file, None);
@@ -429,35 +562,41 @@ impl CadViewerApp {
     fn save_workspace_snapshot(&mut self, path: &Path) {
         let mut board_snaps = Vec::new();
         for b in &self.boards {
-            let Some(ref p) = b.asset.path else {
-                continue;
-            };
-            if b.asset.is_diff {
+            if b.is_diff() {
                 continue;
             }
-            let hidden_layers: Vec<String> = b
-                .asset
-                .layers
-                .iter()
-                .enumerate()
-                .filter_map(|(i, l)| {
-                    if !b.layer_visible.get(i).copied().unwrap_or(true) {
-                        Some(l.name.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let Some(p) = b.file_path() else {
+                continue;
+            };
+            let (active_space, hidden_layers) = match &b.content {
+                BoardContent::Cad(c) => {
+                    let hidden: Vec<String> = c
+                        .asset
+                        .layers
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, l)| {
+                            if !c.layer_visible.get(i).copied().unwrap_or(true) {
+                                Some(l.name.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    (c.active_space, hidden)
+                }
+                BoardContent::Raster(r) => (r.active_page, Vec::new()),
+            };
             board_snaps.push(BoardSnapshot {
                 path: p.clone(),
                 canvas_center: b.canvas_center,
                 user_scale: b.user_scale,
-                active_space: b.active_space,
+                active_space,
                 hidden_layers,
             });
         }
         if board_snaps.is_empty() {
-            self.status_toast = Some("当前画布没有可保存的本地图纸".to_string());
+            self.status_toast = Some("当前画布没有可保存的本地文件".to_string());
             return;
         }
         let snap = WorkspaceSnapshot {
@@ -490,9 +629,17 @@ impl CadViewerApp {
 
         // 清空现有画布并释放 GPU 资源
         for b in self.boards.drain(..) {
-            self.pending_gpu_removals.push(b.id);
+            if b.is_cad() {
+                self.pending_gpu_removals.push(b.id);
+            }
         }
         self.active_board_id = None;
+        self.selected_boards.clear();
+        self.pending_batch_ids.clear();
+        self.pending_batch_from_empty = false;
+        self.dragging_board = None;
+        self.marquee_drag_start = None;
+        self.marquee_base_selection.clear();
         self.measure_dist = None;
         self.measure_area = None;
         self.search_highlight = None;
@@ -522,14 +669,17 @@ impl CadViewerApp {
     }
 
     fn poll_bg_messages(&mut self) {
-        let mut added_normal = false;
         let mut added_any = false;
         let was_empty = self.boards.is_empty();
 
         while let Ok(msg) = self.bg_rx.try_recv() {
-            self.loading_count = self.loading_count.saturating_sub(1);
             match msg {
-                BgMessage::Loaded { asset, restore } => {
+                BgMessage::CadLoaded {
+                    load_seq,
+                    asset,
+                    restore,
+                } => {
+                    self.loading_count = self.loading_count.saturating_sub(1);
                     if let (false, Some(p)) = (asset.is_diff, &asset.path) {
                         self.settings.push_recent(p);
                         self.settings.save();
@@ -538,37 +688,122 @@ impl CadViewerApp {
                     let id = self.next_board_id;
                     self.next_board_id += 1;
 
-                    let board = if let Some(bs) = restore {
-                        let mut b = DrawingBoard::new(id, Arc::clone(&asset), bs.canvas_center);
+                    let mut board = if let Some(bs) = restore {
+                        let mut b = DrawingBoard::new_cad(id, Arc::clone(&asset), bs.canvas_center);
                         b.user_scale = bs.user_scale.clamp(0.1, 20.0);
-                        b.active_space = bs.active_space.min(asset.spaces.len().saturating_sub(1));
-                        if !bs.hidden_layers.is_empty() {
-                            for (i, layer) in b.asset.layers.iter().enumerate() {
-                                if bs.hidden_layers.iter().any(|h| h == &layer.name) {
-                                    if let Some(vis) = b.layer_visible.get_mut(i) {
-                                        *vis = false;
+                        if let Some(cad) = b.as_cad_mut() {
+                            cad.active_space =
+                                bs.active_space.min(asset.spaces.len().saturating_sub(1));
+                            if !bs.hidden_layers.is_empty() {
+                                for (i, layer) in cad.asset.layers.iter().enumerate() {
+                                    if bs.hidden_layers.iter().any(|h| h == &layer.name) {
+                                        if let Some(vis) = cad.layer_visible.get_mut(i) {
+                                            *vis = false;
+                                        }
                                     }
                                 }
                             }
                         }
                         b
                     } else {
-                        let temp = DrawingBoard::new(id, Arc::clone(&asset), [0.0, 0.0]);
+                        let temp = DrawingBoard::new_cad(id, Arc::clone(&asset), [0.0, 0.0]);
                         let sz = temp.canvas_size();
                         let pos = next_board_placement(&self.boards, sz);
-                        if self.boards.is_empty() {
+                        if !self.boards.iter().any(|b| b.is_cad()) {
                             self.display_unit = asset.units;
                         }
-                        added_normal = true;
-                        DrawingBoard::new(id, Arc::clone(&asset), pos)
+                        self.pending_batch_ids.push(id);
+                        DrawingBoard::new_cad(id, Arc::clone(&asset), pos)
                     };
+                    board.load_seq = load_seq;
 
                     self.pending_gpu_uploads.push((id, asset));
-                    self.boards.push(board);
+                    let insert_pos = self
+                        .boards
+                        .iter()
+                        .position(|b| b.load_seq > load_seq)
+                        .unwrap_or(self.boards.len());
+                    self.boards.insert(insert_pos, board);
                     self.active_board_id = Some(id);
                     added_any = true;
                 }
+                BgMessage::RasterLoaded {
+                    load_seq,
+                    asset,
+                    initial_page,
+                    page_data,
+                    restore,
+                } => {
+                    self.loading_count = self.loading_count.saturating_sub(1);
+                    if let Some(p) = &asset.path {
+                        self.settings.push_recent(p);
+                        self.settings.save();
+                    }
+
+                    let id = self.next_board_id;
+                    self.next_board_id += 1;
+
+                    let mut board = if let Some(bs) = restore {
+                        let mut b = DrawingBoard::new_raster(
+                            id,
+                            asset,
+                            initial_page,
+                            page_data,
+                            bs.canvas_center,
+                        );
+                        b.user_scale = bs.user_scale.clamp(0.1, 20.0);
+                        b
+                    } else {
+                        let mut b = DrawingBoard::new_raster(
+                            id,
+                            asset,
+                            initial_page,
+                            page_data,
+                            [0.0, 0.0],
+                        );
+                        let sz = b.canvas_size();
+                        b.canvas_center = next_board_placement(&self.boards, sz);
+                        self.pending_batch_ids.push(id);
+                        b
+                    };
+                    board.load_seq = load_seq;
+
+                    let insert_pos = self
+                        .boards
+                        .iter()
+                        .position(|b| b.load_seq > load_seq)
+                        .unwrap_or(self.boards.len());
+                    self.boards.insert(insert_pos, board);
+                    self.active_board_id = Some(id);
+                    added_any = true;
+                }
+                BgMessage::PdfPageReady {
+                    board_id,
+                    page_idx,
+                    page_data,
+                } => {
+                    if let Some(b) = self.boards.iter_mut().find(|b| b.id == board_id) {
+                        if let Some(r) = b.as_raster_mut() {
+                            r.insert_page(page_idx, page_data);
+                        }
+                    }
+                }
+                BgMessage::PdfPageFailed {
+                    board_id,
+                    page_idx,
+                    err,
+                } => {
+                    if let Some(b) = self.boards.iter_mut().find(|b| b.id == board_id) {
+                        if let Some(r) = b.as_raster_mut() {
+                            if r.loading_page == Some(page_idx) {
+                                r.loading_page = None;
+                            }
+                        }
+                    }
+                    self.status_toast = Some(format!("渲染 PDF 第 {} 页失败: {}", page_idx + 1, err));
+                }
                 BgMessage::Failed(path, err) => {
+                    self.loading_count = self.loading_count.saturating_sub(1);
                     self.status_toast = Some(format!(
                         "加载失败 {}: {}",
                         path.file_name().and_then(|s| s.to_str()).unwrap_or("文件"),
@@ -578,15 +813,25 @@ impl CadViewerApp {
             }
         }
 
-        if added_any {
-            if added_normal {
-                if was_empty && self.boards.len() > 1 {
+        // 等本批异步加载全部结束后，自动按进入顺序做自适应紧凑排版并适配视野
+        if self.loading_count == 0 && !self.pending_batch_ids.is_empty() {
+            let batch_ids = std::mem::take(&mut self.pending_batch_ids);
+            let from_empty = self.pending_batch_from_empty;
+            self.pending_batch_from_empty = false;
+
+            if from_empty {
+                if self.boards.len() > 1 {
                     arrange_boards_grid(&mut self.boards);
                 }
-                if was_empty {
-                    self.needs_initial_fit = true;
-                }
+                self.needs_initial_fit = true;
+            } else if batch_ids.len() > 1 {
+                arrange_new_batch_beside(&mut self.boards, &batch_ids);
             }
+        } else if added_any && was_empty {
+            self.needs_initial_fit = true;
+        }
+
+        if added_any {
             if !self.search_query.trim().is_empty() {
                 self.run_text_search();
             }
@@ -601,10 +846,16 @@ impl CadViewerApp {
 
     fn close_board(&mut self, board_id: u64) {
         if let Some(pos) = self.boards.iter().position(|b| b.id == board_id) {
-            self.boards.remove(pos);
-            self.pending_gpu_removals.push(board_id);
+            let removed = self.boards.remove(pos);
+            if removed.is_cad() {
+                self.pending_gpu_removals.push(board_id);
+            }
+            self.selected_boards.retain(|&id| id != board_id);
             if self.active_board_id == Some(board_id) {
                 self.active_board_id = self.boards.first().map(|b| b.id);
+            }
+            if self.dragging_board.is_some_and(|(id, _)| id == board_id) {
+                self.dragging_board = None;
             }
             if self.measure_dist.as_ref().is_some_and(|m| m.board_id == board_id) {
                 self.measure_dist = None;
@@ -621,6 +872,69 @@ impl CadViewerApp {
         }
     }
 
+    fn clear_all_boards(&mut self) {
+        let count = self.boards.len();
+        for b in self.boards.drain(..) {
+            if b.is_cad() {
+                self.pending_gpu_removals.push(b.id);
+            }
+        }
+        self.active_board_id = None;
+        self.selected_boards.clear();
+        self.pending_batch_ids.clear();
+        self.pending_batch_from_empty = false;
+        self.dragging_board = None;
+        self.marquee_drag_start = None;
+        self.marquee_base_selection.clear();
+        self.measure_dist = None;
+        self.measure_area = None;
+        self.entity_area_toast = None;
+        self.search_highlight = None;
+        self.search_results.clear();
+        self.snip_drag_start = None;
+        self.pending_snip_rect = None;
+        self.pending_copy_active_view = false;
+        self.status_toast = Some(format!("已清空全部 {} 张图纸", count));
+    }
+
+    fn close_selected_boards(&mut self) {
+        let ids = std::mem::take(&mut self.selected_boards);
+        let count = ids.len();
+        for id in ids {
+            self.close_board(id);
+        }
+        if count > 0 {
+            self.status_toast = Some(format!("已关闭选中的 {} 张图纸", count));
+        }
+    }
+
+    fn copy_text_to_clipboard(&mut self, text: String, ok_toast: String) {
+        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text)) {
+            Ok(()) => {
+                self.status_toast = Some(ok_toast);
+            }
+            Err(e) => {
+                self.status_toast = Some(format!("写入剪贴板失败: {}", e));
+            }
+        }
+    }
+
+    fn copy_selected_board_names(&mut self) {
+        let items: Vec<([f64; 2], f64, String)> = self
+            .boards
+            .iter()
+            .filter(|b| self.selected_boards.contains(&b.id))
+            .map(|b| (b.canvas_center, b.canvas_size()[1], b.display_name().to_string()))
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let ordered = sort_board_names_reading_order(items);
+        let count = ordered.len();
+        let joined = ordered.join("\n");
+        self.copy_text_to_clipboard(joined, format!("已复制 {} 张图纸名称到剪贴板", count));
+    }
+
     fn run_text_search(&mut self) {
         self.search_results.clear();
         let q = self.search_query.trim();
@@ -632,10 +946,13 @@ impl CadViewerApp {
             if !self.search_all_boards && Some(board.id) != self.active_board_id {
                 continue;
             }
-            for (si, sp) in board.asset.spaces.iter().enumerate() {
-                let hits = search_texts_in_space(sp, si, &board.layer_visible, q, false);
+            let Some(cad) = board.as_cad() else {
+                continue;
+            };
+            for (si, sp) in cad.asset.spaces.iter().enumerate() {
+                let hits = search_texts_in_space(sp, si, &cad.layer_visible, q, false);
                 for m in hits {
-                    let layer_name = board
+                    let layer_name = cad
                         .asset
                         .layers
                         .get(m.layer_idx as usize)
@@ -643,7 +960,7 @@ impl CadViewerApp {
                         .unwrap_or_default();
                     self.search_results.push(GlobalTextHit {
                         board_id: board.id,
-                        board_name: board.asset.name.clone(),
+                        board_name: cad.asset.name.clone(),
                         layer_name,
                         space_name: sp.name.clone(),
                         matched: m,
@@ -659,12 +976,18 @@ impl CadViewerApp {
             return;
         };
         let board = &mut self.boards[bi];
-        board.active_space = hit.matched.space_idx;
-        board.selected_entity = Some(hit.matched.entity_idx);
-        board.selected_layer = None;
+        let Some(cad) = board.as_cad_mut() else {
+            return;
+        };
+        cad.active_space = hit.matched.space_idx;
+        cad.selected_entity = Some(hit.matched.entity_idx);
+        cad.selected_layer = None;
 
         // 将画布相机精准飞跃聚焦到文字包围盒处
-        let sp = board.current_space();
+        let Some(cad) = board.as_cad() else {
+            return;
+        };
+        let sp = cad.current_space();
         let lcx = 0.5 * (sp.bounds_min[0] + sp.bounds_max[0]) as f64;
         let lcy = 0.5 * (sp.bounds_min[1] + sp.bounds_max[1]) as f64;
         let s = board.local_to_canvas_scale();
@@ -699,11 +1022,16 @@ impl CadViewerApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.show_about_dialog || self.show_export_dialog || self.show_diff_dialog {
+        if self.show_about_dialog
+            || self.show_export_dialog
+            || self.show_diff_dialog
+            || self.show_clear_all_dialog
+        {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.show_about_dialog = false;
                 self.show_export_dialog = false;
                 self.show_diff_dialog = false;
+                self.show_clear_all_dialog = false;
             }
             return;
         }
@@ -711,6 +1039,7 @@ impl CadViewerApp {
             return;
         }
         let mut smart_copy = false;
+        let mut pdf_page_delta: i32 = 0;
         ctx.input(|i| {
             if i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::C) {
                 self.tool = ToolMode::SnipClipboard;
@@ -718,6 +1047,12 @@ impl CadViewerApp {
                 self.status_toast = Some("框选截图模式：拖拽框选任意区域复制到剪贴板 (Esc 取消)".to_string());
             } else if i.modifiers.command && i.key_pressed(egui::Key::C) {
                 smart_copy = true;
+            }
+            if i.key_pressed(egui::Key::PageUp) {
+                pdf_page_delta -= 1;
+            }
+            if i.key_pressed(egui::Key::PageDown) {
+                pdf_page_delta += 1;
             }
             if i.modifiers.command && i.key_pressed(egui::Key::F) {
                 self.zen_mode = false;
@@ -774,19 +1109,26 @@ impl CadViewerApp {
                     || self.entity_area_toast.is_some()
                     || self.search_highlight.is_some()
                     || self.snip_drag_start.is_some()
+                    || self.marquee_drag_start.is_some()
+                    || !self.selected_boards.is_empty()
                     || self.tool != ToolMode::Select
                     || self
                         .boards
                         .iter()
-                        .any(|b| b.selected_entity.is_some() || b.selected_layer.is_some());
+                        .any(|b| b.as_cad().is_some_and(|c| c.selected_entity.is_some() || c.selected_layer.is_some()));
                 self.measure_dist = None;
                 self.measure_area = None;
                 self.entity_area_toast = None;
                 self.search_highlight = None;
                 self.snip_drag_start = None;
+                self.marquee_drag_start = None;
+                self.marquee_base_selection.clear();
+                self.selected_boards.clear();
                 for b in &mut self.boards {
-                    b.selected_entity = None;
-                    b.selected_layer = None;
+                    if let Some(cad) = b.as_cad_mut() {
+                        cad.selected_entity = None;
+                        cad.selected_layer = None;
+                    }
                 }
                 self.tool = ToolMode::Select;
                 if !had_state && self.zen_mode {
@@ -802,52 +1144,74 @@ impl CadViewerApp {
             }
         });
 
+        if pdf_page_delta != 0 {
+            if let Some(bi) = self.active_board_index() {
+                if let Some(r) = self.boards[bi].as_raster() {
+                    if r.asset.kind == RasterKind::Pdf && r.asset.page_count() > 1 {
+                        let cur = r.active_page as i32;
+                        let max_idx = r.asset.page_count().saturating_sub(1) as i32;
+                        let next = (cur + pdf_page_delta).clamp(0, max_idx) as usize;
+                        if next != r.active_page {
+                            self.switch_pdf_page(ctx, bi, next);
+                        }
+                    }
+                }
+            }
+        }
+
         if smart_copy {
             self.trigger_smart_copy();
         }
     }
 
     fn trigger_smart_copy(&mut self) {
-        // 若当前选中了图元，复制其文字内容或属性摘要；否则把当前画板屏幕视野高清复制到剪贴板
+        // 若当前框选了多张图纸，Ctrl+C 直接复制全部选中图纸名称；
+        // 若选中了单个 CAD 图元，复制其文字内容或属性摘要；否则把当前画板屏幕视野高清复制到剪贴板
+        if self.selected_boards.len() >= 2 {
+            self.copy_selected_board_names();
+            return;
+        }
         if let Some(bi) = self.active_board_index() {
             let b = &self.boards[bi];
-            if let Some(eid) = b.selected_entity {
-                if let Some(ent) = b.current_space().entities.get(eid as usize) {
-                    let text_to_copy = if let Some(ref t) = ent.text_preview {
-                        t.clone()
-                    } else {
-                        let layer = b
-                            .asset
-                            .layers
-                            .get(ent.layer_idx as usize)
-                            .map(|l| l.name.as_str())
-                            .unwrap_or("0");
-                        let mut parts = vec![
-                            format!("图纸: {}", b.asset.name),
-                            format!("图层: {}", layer),
-                            format!("类型: {}", ent.kind.label_zh()),
-                        ];
-                        if let Some(r) = ent.radius {
-                            parts.push(format!("半径: {}", self.format_length(r, b.asset.units)));
+            if let Some(cad) = b.as_cad() {
+                if let Some(eid) = cad.selected_entity {
+                    if let Some(ent) = cad.current_space().entities.get(eid as usize) {
+                        let text_to_copy = if let Some(ref t) = ent.text_preview {
+                            t.clone()
+                        } else {
+                            let layer = cad
+                                .asset
+                                .layers
+                                .get(ent.layer_idx as usize)
+                                .map(|l| l.name.as_str())
+                                .unwrap_or("0");
+                            let mut parts = vec![
+                                format!("图纸: {}", cad.asset.name),
+                                format!("图层: {}", layer),
+                                format!("类型: {}", ent.kind.label_zh()),
+                            ];
+                            if let Some(r) = ent.radius {
+                                parts.push(format!("半径: {}", self.format_length(r, cad.asset.units)));
+                            }
+                            if let Some(len) = ent.length {
+                                parts.push(format!("长度: {}", self.format_length(len, cad.asset.units)));
+                            }
+                            if let Some(area) = ent.area {
+                                parts.push(format!("面积: {}", self.format_area(area, cad.asset.units)));
+                            }
+                            parts.join(" | ")
+                        };
+                        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text_to_copy.clone())) {
+                            Ok(()) => {
+                                let preview: String = text_to_copy.chars().take(40).collect();
+                                self.status_toast = Some(format!("已复制文本到剪贴板: {}", preview));
+                            }
+                            Err(e) => {
+                                self.status_toast = Some(format!("写入剪贴板失败: {}", e));
+                            }
                         }
-                        if let Some(len) = ent.length {
-                            parts.push(format!("长度: {}", self.format_length(len, b.asset.units)));
-                        }
-                        if let Some(area) = ent.area {
-                            parts.push(format!("面积: {}", self.format_area(area, b.asset.units)));
-                        }
-                        parts.join(" | ")
-                    };
-                    match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text_to_copy.clone())) {
-                        Ok(()) => {
-                            let preview: String = text_to_copy.chars().take(40).collect();
-                            self.status_toast = Some(format!("已复制文本到剪贴板: {}", preview));
-                        }
-                        Err(e) => {
-                            self.status_toast = Some(format!("写入剪贴板失败: {}", e));
-                        }
+                        return;
                     }
-                    return;
                 }
             }
             self.pending_copy_active_view = true;
@@ -933,11 +1297,20 @@ impl CadViewerApp {
 
                     // 打开 & 工作台菜单
                     if toolbar_btn(ui, &p, "打开", true)
-                        .on_hover_text("支持多选 DWG / DXF / .zencad 工作台，也可直接拖入画布")
+                        .on_hover_text(
+                            "支持多选 DWG / DXF / PDF / 图片与 .zencad 工作台，也可直接拖入文件或文件夹",
+                        )
                         .clicked()
                     {
                         if let Some(files) = rfd::FileDialog::new()
-                            .add_filter("CAD 图纸与工作台", &["dwg", "dxf", "zencad"])
+                            .add_filter(
+                                "全部支持格式 (CAD / PDF / 图片 / 工作台)",
+                                &["dwg", "dxf", "pdf", "png", "jpg", "jpeg", "webp", "bmp", "zencad"],
+                            )
+                            .add_filter("CAD 图纸 (DWG / DXF)", &["dwg", "dxf"])
+                            .add_filter("PDF 文档", &["pdf"])
+                            .add_filter("图片 (PNG / JPG / WebP / BMP)", &["png", "jpg", "jpeg", "webp", "bmp"])
+                            .add_filter("ZenCAD 工作台", &["zencad"])
                             .pick_files()
                         {
                             self.enqueue_paths(&ctx, files);
@@ -956,7 +1329,7 @@ impl CadViewerApp {
                             let has_local = self
                                 .boards
                                 .iter()
-                                .any(|b| !b.asset.is_diff && b.asset.path.is_some());
+                                .any(|b| !b.is_diff() && b.file_path().is_some());
                             if ui
                                 .add_enabled(has_local, egui::Button::new("保存工作台 (.zencad)..."))
                                 .clicked()
@@ -1099,37 +1472,47 @@ impl CadViewerApp {
                         fit_camera_to_all(&mut self.camera, &self.boards, self.last_canvas_rect);
                     }
                     if toolbar_btn(ui, &p, "平铺", self.boards.len() > 1)
-                        .on_hover_text("将多张图纸整洁排布在无限画布中")
+                        .on_hover_text("按进入顺序自动紧凑排版（框选多张图纸时仅原地重排选中图纸）")
                         .clicked()
                     {
-                        arrange_boards_grid(&mut self.boards);
-                        fit_camera_to_all(&mut self.camera, &self.boards, self.last_canvas_rect);
+                        if self.selected_boards.len() >= 2 {
+                            let count = self.selected_boards.len();
+                            arrange_subset_in_place(&mut self.boards, &self.selected_boards);
+                            self.status_toast = Some(format!("已自动排版选中的 {} 张图纸", count));
+                        } else {
+                            arrange_boards_grid(&mut self.boards);
+                            fit_camera_to_all(&mut self.camera, &self.boards, self.last_canvas_rect);
+                            self.status_toast =
+                                Some(format!("已按顺序自动排版全部 {} 张图纸", self.boards.len()));
+                        }
                     }
 
-                    let non_diff_ids: Vec<u64> = self
+                    let non_diff_cad_ids: Vec<u64> = self
                         .boards
                         .iter()
-                        .filter(|b| !b.asset.is_diff)
+                        .filter(|b| b.is_cad() && !b.is_diff())
                         .map(|b| b.id)
                         .collect();
-                    if toolbar_btn(ui, &p, "比对", non_diff_ids.len() >= 2)
-                        .on_hover_text("两张图纸一键叠图差异比对（红删 / 绿增 / 灰不变）")
+                    if toolbar_btn(ui, &p, "比对", non_diff_cad_ids.len() >= 2)
+                        .on_hover_text("两张 CAD 图纸一键叠图差异比对（红删 / 绿增 / 灰不变）")
                         .clicked()
                     {
-                        if self.diff_base_board.is_none_or(|id| !non_diff_ids.contains(&id)) {
-                            self.diff_base_board = non_diff_ids.first().copied();
+                        if self.diff_base_board.is_none_or(|id| !non_diff_cad_ids.contains(&id)) {
+                            self.diff_base_board = non_diff_cad_ids.first().copied();
                         }
-                        if self.diff_target_board.is_none_or(|id| !non_diff_ids.contains(&id))
+                        if self.diff_target_board.is_none_or(|id| !non_diff_cad_ids.contains(&id))
                             || self.diff_target_board == self.diff_base_board
                         {
-                            self.diff_target_board = non_diff_ids.get(1).copied();
+                            self.diff_target_board = non_diff_cad_ids.get(1).copied();
                         }
                         self.show_diff_dialog = true;
                     }
 
-                    let has_active = self.active_board_index().is_some();
-                    if toolbar_btn(ui, &p, "导出", has_active)
-                        .on_hover_text("导出当前单张图纸为真矢量 PDF 或高清 PNG")
+                    let active_is_cad = self
+                        .active_board_index()
+                        .is_some_and(|bi| self.boards[bi].is_cad());
+                    if toolbar_btn(ui, &p, "导出", active_is_cad)
+                        .on_hover_text("导出当前 CAD 矢量图纸为真矢量 PDF 或高清 PNG")
                         .clicked()
                     {
                         self.show_export_dialog = true;
@@ -1185,6 +1568,7 @@ impl CadViewerApp {
         if !self.show_left_panel {
             return;
         }
+        let ctx = ui.ctx().clone();
         let p = ThemePalette::for_mode(self.dark_theme);
         let panel_frame = egui::Frame::new()
             .fill(p.surface_panel)
@@ -1208,9 +1592,30 @@ impl CadViewerApp {
                     Stroke::new(1.0, p.border),
                 );
 
-                // 1. 画布图纸列表（严格分栏截断，彻底杜绝长文件名与右侧按钮重叠）
+                // 1. 画布图纸列表（严格分栏截断，右上角提供「清空」按钮带二次确认）
                 let count_str = format!("{}", self.boards.len());
-                section_header(ui, &p, "画布图纸", Some(&count_str));
+                ui.horizontal(|ui| {
+                    section_header(ui, &p, "画布图纸", Some(&count_str));
+                    if !self.boards.is_empty() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let clear_btn = ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("清空")
+                                            .size(11.5)
+                                            .color(p.text_secondary),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("清空画布中的全部图纸");
+                            if clear_btn.clicked() {
+                                self.show_clear_all_dialog = true;
+                            }
+                        });
+                    }
+                });
                 ui.add_space(6.0);
 
                 let mut to_focus: Option<usize> = None;
@@ -1223,13 +1628,18 @@ impl CadViewerApp {
                         ui.spacing_mut().item_spacing.y = 3.0;
                         if self.boards.is_empty() {
                             ui.label(
-                                egui::RichText::new("暂无图纸，请拖放 DWG / DXF 到画布")
+                                egui::RichText::new("暂无内容，请拖放 DWG / DXF / PDF / 图片到画布")
                                     .size(12.0)
                                     .color(p.text_muted),
                             );
                         }
+                        let has_multi_sel = !self.selected_boards.is_empty();
                         for (idx, b) in self.boards.iter().enumerate() {
-                            let is_active = Some(b.id) == self.active_board_id;
+                            let is_active = if has_multi_sel {
+                                self.selected_boards.contains(&b.id)
+                            } else {
+                                Some(b.id) == self.active_board_id
+                            };
                             let row_fill = if is_active {
                                 p.accent_soft
                             } else {
@@ -1262,7 +1672,7 @@ impl CadViewerApp {
                                                 |ui| {
                                                     ui.add(
                                                         egui::Label::new(
-                                                            egui::RichText::new(&b.asset.name)
+                                                            egui::RichText::new(b.display_name())
                                                                 .size(12.5)
                                                                 .color(name_color),
                                                         )
@@ -1273,18 +1683,37 @@ impl CadViewerApp {
                                             )
                                             .inner;
                                         if name_resp.clicked() {
+                                            if ui.input(|i| i.modifiers.command || i.modifiers.shift) {
+                                                if let Some(pos) =
+                                                    self.selected_boards.iter().position(|&id| id == b.id)
+                                                {
+                                                    self.selected_boards.remove(pos);
+                                                } else {
+                                                    if self.selected_boards.is_empty() {
+                                                        if let Some(prev) = self.active_board_id {
+                                                            if prev != b.id {
+                                                                self.selected_boards.push(prev);
+                                                            }
+                                                        }
+                                                    }
+                                                    self.selected_boards.push(b.id);
+                                                }
+                                            } else {
+                                                self.selected_boards.clear();
+                                            }
                                             self.active_board_id = Some(b.id);
                                         }
                                         if name_resp.double_clicked() {
+                                            self.selected_boards.clear();
                                             self.active_board_id = Some(b.id);
                                             to_focus = Some(idx);
                                         }
                                         let tip = b
-                                            .asset
-                                            .path
-                                            .as_ref()
-                                            .map(|pp| format!("{}\n双击聚焦此图纸", pp.display()))
-                                            .unwrap_or_else(|| format!("{}\n双击聚焦此图纸", b.asset.name));
+                                            .file_path()
+                                            .map(|pp| format!("{}\n双击聚焦此画板", pp.display()))
+                                            .unwrap_or_else(|| {
+                                                format!("{}\n双击聚焦此画板", b.display_name())
+                                            });
                                         name_resp.on_hover_text(tip);
 
                                         ui.with_layout(
@@ -1322,10 +1751,279 @@ impl CadViewerApp {
                 ui.separator();
                 ui.add_space(4.0);
 
-                // 2. 当前画板 Layout 布局切换（现代分段标签胶囊）
+                // 2. 当前画板上下文面板（CAD 显示布局空间 + 图层控制；PDF 显示页码导航 + 文档信息；图片显示图片属性）
                 let Some(bi) = self.active_board_index() else {
                     return;
                 };
+
+                if !self.boards[bi].is_cad() {
+                    let mut switch_to_page: Option<usize> = None;
+                    let mut copy_board_name: Option<String> = None;
+                    if let Some(r) = self.boards[bi].as_raster() {
+                        let kind = r.asset.kind;
+                        let page_count = r.asset.page_count();
+                        let active_page = r.active_page;
+                        let loading_page = r.loading_page;
+                        let render_dims = r.active_page_dims();
+                        let orig_sz = r.asset.page_size(active_page);
+                        let badge = r.asset.format_badge.clone();
+                        let load_ms = r.asset.load_ms;
+                        let name = r.asset.name.clone();
+
+                        if kind == RasterKind::Pdf {
+                            let page_badge = format!("{}/{}", active_page + 1, page_count);
+                            section_header(ui, &p, "PDF 页面", Some(&page_badge));
+                            ui.add_space(6.0);
+
+                            if page_count > 1 {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if toolbar_btn(ui, &p, "上一页", active_page > 0)
+                                        .on_hover_text("快捷键 PageUp")
+                                        .clicked()
+                                    {
+                                        switch_to_page = Some(active_page.saturating_sub(1));
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "第 {} / {} 页",
+                                            active_page + 1,
+                                            page_count
+                                        ))
+                                        .size(12.0)
+                                        .color(p.text_secondary),
+                                    );
+                                    if toolbar_btn(ui, &p, "下一页", active_page + 1 < page_count)
+                                        .on_hover_text("快捷键 PageDown")
+                                        .clicked()
+                                    {
+                                        switch_to_page =
+                                            Some((active_page + 1).min(page_count.saturating_sub(1)));
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                egui::Frame::new()
+                                    .fill(p.surface_subtle)
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(egui::Margin::same(4))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("pdf_pages_scroll")
+                                            .max_height(168.0)
+                                            .show(ui, |ui| {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing =
+                                                        Vec2::new(3.0, 3.0);
+                                                    for pi in 0..page_count {
+                                                        if segment_tab(
+                                                            ui,
+                                                            &p,
+                                                            active_page == pi,
+                                                            &format!("{}", pi + 1),
+                                                        )
+                                                        .on_hover_text(format!("跳转到第 {} 页", pi + 1))
+                                                        .clicked()
+                                                        {
+                                                            switch_to_page = Some(pi);
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                    });
+                                if let Some(lp) = loading_page {
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            egui::RichText::new(format!("正在渲染第 {} 页...", lp + 1))
+                                                .size(11.5)
+                                                .color(p.accent_text),
+                                        );
+                                    });
+                                }
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                            }
+
+                            section_header(ui, &p, "文档信息", Some(&badge));
+                            ui.add_space(6.0);
+                            egui::Frame::new()
+                                .fill(p.surface_subtle)
+                                .stroke(Stroke::new(1.0, p.border))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(egui::Margin::same(9))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    egui::Grid::new("pdf_info_grid")
+                                        .num_columns(2)
+                                        .spacing([10.0, 5.0])
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new("文件类型")
+                                                    .size(12.0)
+                                                    .color(p.text_muted),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new("系统原生 PDF")
+                                                    .size(12.0)
+                                                    .color(p.text_primary),
+                                            );
+                                            ui.end_row();
+
+                                            ui.label(
+                                                egui::RichText::new("文档页数")
+                                                    .size(12.0)
+                                                    .color(p.text_muted),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!("{} 页", page_count))
+                                                    .size(12.0)
+                                                    .monospace()
+                                                    .color(p.text_primary),
+                                            );
+                                            ui.end_row();
+
+                                            ui.label(
+                                                egui::RichText::new("渲染清晰度")
+                                                    .size(12.0)
+                                                    .color(p.text_muted),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} × {} px",
+                                                    render_dims[0], render_dims[1]
+                                                ))
+                                                .size(12.0)
+                                                .monospace()
+                                                .color(p.text_primary),
+                                            );
+                                            ui.end_row();
+
+                                            ui.label(
+                                                egui::RichText::new("加载耗时")
+                                                    .size(12.0)
+                                                    .color(p.text_muted),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!("{:.1} ms", load_ms))
+                                                    .size(12.0)
+                                                    .monospace()
+                                                    .color(p.text_primary),
+                                            );
+                                            ui.end_row();
+                                        });
+                                });
+                        } else {
+                            section_header(ui, &p, "图片信息", Some(&badge));
+                            ui.add_space(6.0);
+                            egui::Frame::new()
+                                .fill(p.surface_subtle)
+                                .stroke(Stroke::new(1.0, p.border))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(egui::Margin::same(9))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    egui::Grid::new("image_info_grid")
+                                        .num_columns(2)
+                                        .spacing([10.0, 5.0])
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new("图像格式")
+                                                    .size(12.0)
+                                                    .color(p.text_muted),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(&badge)
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(p.text_primary),
+                                            );
+                                            ui.end_row();
+
+                                            ui.label(
+                                                egui::RichText::new("原始分辨率")
+                                                    .size(12.0)
+                                                    .color(p.text_muted),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{:.0} × {:.0} px",
+                                                    orig_sz[0], orig_sz[1]
+                                                ))
+                                                .size(12.0)
+                                                .monospace()
+                                                .color(p.text_primary),
+                                            );
+                                            ui.end_row();
+
+                                            if render_dims[0] != orig_sz[0].round() as u32
+                                                || render_dims[1] != orig_sz[1].round() as u32
+                                            {
+                                                ui.label(
+                                                    egui::RichText::new("显示纹理")
+                                                        .size(12.0)
+                                                        .color(p.text_muted),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} × {} px",
+                                                        render_dims[0], render_dims[1]
+                                                    ))
+                                                    .size(12.0)
+                                                    .monospace()
+                                                    .color(p.text_primary),
+                                                );
+                                                ui.end_row();
+                                            }
+
+                                            ui.label(
+                                                egui::RichText::new("解码耗时")
+                                                    .size(12.0)
+                                                    .color(p.text_muted),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!("{:.1} ms", load_ms))
+                                                    .size(12.0)
+                                                    .monospace()
+                                                    .color(p.text_primary),
+                                            );
+                                            ui.end_row();
+                                        });
+                                });
+                        }
+
+                        ui.add_space(8.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("复制文件名称")
+                                        .size(12.0)
+                                        .color(p.text_primary),
+                                )
+                                .min_size(Vec2::new(ui.available_width(), 27.0)),
+                            )
+                            .clicked()
+                        {
+                            copy_board_name = Some(name);
+                        }
+                        ui.add_space(6.0);
+                        let hint = if kind == RasterKind::Pdf {
+                            "支持拖拽排布、滚轮缩放、PageUp/Down 翻页与框选截图 (S)"
+                        } else {
+                            "支持拖拽排布、滚轮缩放、框选截图 (S) 与 Ctrl+C 复制视野"
+                        };
+                        ui.label(egui::RichText::new(hint).size(11.5).color(p.text_muted));
+                    }
+                    if let Some(target_page) = switch_to_page {
+                        self.switch_pdf_page(&ctx, bi, target_page);
+                    }
+                    if let Some(name) = copy_board_name {
+                        self.copy_text_to_clipboard(name.clone(), format!("已复制图纸名称: {}", name));
+                    }
+                    return;
+                }
 
                 section_header(ui, &p, "布局空间", None);
                 ui.add_space(5.0);
@@ -1336,8 +2034,10 @@ impl CadViewerApp {
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-                            let spaces_meta: Vec<(String, bool, usize, usize, usize)> = self.boards
-                                [bi]
+                            let Some(cad) = self.boards[bi].as_cad() else {
+                                return;
+                            };
+                            let spaces_meta: Vec<(String, bool, usize, usize, usize)> = cad
                                 .asset
                                 .spaces
                                 .iter()
@@ -1355,7 +2055,7 @@ impl CadViewerApp {
                                     )
                                 })
                                 .collect();
-                            let cur = self.boards[bi].active_space;
+                            let cur = cad.active_space;
                             for (si, (name, is_empty, segs, texts, vps)) in
                                 spaces_meta.iter().enumerate()
                             {
@@ -1370,9 +2070,11 @@ impl CadViewerApp {
                                     .on_hover_text(tip)
                                     .clicked()
                                 {
-                                    self.boards[bi].active_space = si;
-                                    self.boards[bi].selected_entity = None;
-                                    self.boards[bi].selected_layer = None;
+                                    if let Some(cad_mut) = self.boards[bi].as_cad_mut() {
+                                        cad_mut.active_space = si;
+                                        cad_mut.selected_entity = None;
+                                        cad_mut.selected_layer = None;
+                                    }
                                 }
                             }
                         });
@@ -1383,8 +2085,15 @@ impl CadViewerApp {
                 ui.add_space(4.0);
 
                 // 3. 当前画板图层控制
-                let total_layers = self.boards[bi].asset.layers.len();
-                let visible_layers = self.boards[bi].layer_visible.iter().filter(|&&v| v).count();
+                let (total_layers, visible_layers) = self.boards[bi]
+                    .as_cad()
+                    .map(|c| {
+                        (
+                            c.asset.layers.len(),
+                            c.layer_visible.iter().filter(|&&v| v).count(),
+                        )
+                    })
+                    .unwrap_or((0, 0));
                 let layer_badge = format!("{}/{}", visible_layers, total_layers);
                 ui.horizontal(|ui| {
                     section_header(ui, &p, "图层", Some(&layer_badge));
@@ -1400,8 +2109,10 @@ impl CadViewerApp {
                             )
                             .clicked()
                         {
-                            for v in &mut self.boards[bi].layer_visible {
-                                *v = false;
+                            if let Some(cad) = self.boards[bi].as_cad_mut() {
+                                for v in &mut cad.layer_visible {
+                                    *v = false;
+                                }
                             }
                         }
                         if ui
@@ -1414,43 +2125,47 @@ impl CadViewerApp {
                             )
                             .clicked()
                         {
-                            for v in &mut self.boards[bi].layer_visible {
-                                *v = true;
+                            if let Some(cad) = self.boards[bi].as_cad_mut() {
+                                for v in &mut cad.layer_visible {
+                                    *v = true;
+                                }
                             }
                         }
                     });
                 });
 
                 // Diff 差异画板专属一键滤镜
-                if self.boards[bi].asset.is_diff && self.boards[bi].layer_visible.len() >= 3 {
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let vis = &mut self.boards[bi].layer_visible;
-                        let u = DIFF_LAYER_UNCHANGED as usize;
-                        let a = DIFF_LAYER_ADDED as usize;
-                        let r = DIFF_LAYER_REMOVED as usize;
-                        if ui.small_button("全部").clicked() {
-                            vis[u] = true;
-                            vis[a] = true;
-                            vis[r] = true;
-                        }
-                        if ui.small_button("仅差异").clicked() {
-                            vis[u] = false;
-                            vis[a] = true;
-                            vis[r] = true;
-                        }
-                        if ui.small_button("仅新增 +").clicked() {
-                            vis[u] = false;
-                            vis[a] = true;
-                            vis[r] = false;
-                        }
-                        if ui.small_button("仅删除 -").clicked() {
-                            vis[u] = false;
-                            vis[a] = false;
-                            vis[r] = true;
-                        }
-                    });
+                if let Some(cad) = self.boards[bi].as_cad_mut() {
+                    if cad.asset.is_diff && cad.layer_visible.len() >= 3 {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let vis = &mut cad.layer_visible;
+                            let u = DIFF_LAYER_UNCHANGED as usize;
+                            let a = DIFF_LAYER_ADDED as usize;
+                            let r = DIFF_LAYER_REMOVED as usize;
+                            if ui.small_button("全部").clicked() {
+                                vis[u] = true;
+                                vis[a] = true;
+                                vis[r] = true;
+                            }
+                            if ui.small_button("仅差异").clicked() {
+                                vis[u] = false;
+                                vis[a] = true;
+                                vis[r] = true;
+                            }
+                            if ui.small_button("仅新增 +").clicked() {
+                                vis[u] = false;
+                                vis[a] = true;
+                                vis[r] = false;
+                            }
+                            if ui.small_button("仅删除 -").clicked() {
+                                vis[u] = false;
+                                vis[a] = false;
+                                vis[r] = true;
+                            }
+                        });
+                    }
                 }
 
                 ui.add_space(5.0);
@@ -1463,28 +2178,32 @@ impl CadViewerApp {
                 ui.add_space(6.0);
 
                 let filter_lower = self.layer_filter.trim().to_lowercase();
-                let entity_layer = self.boards[bi]
-                    .selected_entity
-                    .and_then(|eid| self.boards[bi].current_space().entities.get(eid as usize))
-                    .map(|e| e.layer_idx as usize);
-                let active_layer = self.boards[bi].selected_layer.or(entity_layer);
+                let active_layer = self.boards[bi].as_cad().and_then(|cad| {
+                    let entity_layer = cad
+                        .selected_entity
+                        .and_then(|eid| cad.current_space().entities.get(eid as usize))
+                        .map(|e| e.layer_idx as usize);
+                    cad.selected_layer.or(entity_layer)
+                });
 
                 egui::ScrollArea::vertical()
                     .id_salt("layers_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        let board = &mut self.boards[bi];
+                        let Some(cad) = self.boards[bi].as_cad_mut() else {
+                            return;
+                        };
                         let mut isolate_layer: Option<usize> = None;
 
-                        for (li, layer) in board.asset.layers.iter().enumerate() {
+                        for (li, layer) in cad.asset.layers.iter().enumerate() {
                             if !filter_lower.is_empty()
                                 && !layer.name.to_lowercase().contains(&filter_lower)
                             {
                                 continue;
                             }
                             let is_sel_layer = active_layer == Some(li);
-                            let is_vis = board.layer_visible.get(li).copied().unwrap_or(true);
+                            let is_vis = cad.layer_visible.get(li).copied().unwrap_or(true);
                             let has_entities = layer.entity_count > 0;
 
                             let row_bg = if is_sel_layer {
@@ -1506,7 +2225,7 @@ impl CadViewerApp {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 7.0;
-                                        if let Some(vis) = board.layer_visible.get_mut(li) {
+                                        if let Some(vis) = cad.layer_visible.get_mut(li) {
                                             layer_check(ui, &p, vis);
                                         }
 
@@ -1601,14 +2320,14 @@ impl CadViewerApp {
 
                                         if row_resp.double_clicked() {
                                             isolate_layer = Some(li);
-                                            board.selected_layer = Some(li);
-                                            board.selected_entity = None;
+                                            cad.selected_layer = Some(li);
+                                            cad.selected_entity = None;
                                         } else if row_resp.clicked() {
-                                            if board.selected_layer == Some(li) {
-                                                board.selected_layer = None;
+                                            if cad.selected_layer == Some(li) {
+                                                cad.selected_layer = None;
                                             } else {
-                                                board.selected_layer = Some(li);
-                                                board.selected_entity = None;
+                                                cad.selected_layer = Some(li);
+                                                cad.selected_entity = None;
                                             }
                                         }
                                         row_resp.on_hover_text(format!(
@@ -1620,7 +2339,7 @@ impl CadViewerApp {
                         }
 
                         if let Some(target) = isolate_layer {
-                            for (i, v) in board.layer_visible.iter_mut().enumerate() {
+                            for (i, v) in cad.layer_visible.iter_mut().enumerate() {
                                 *v = i == target;
                             }
                         }
@@ -1635,19 +2354,19 @@ impl CadViewerApp {
         }
 
         let selected_entity_info = self.active_board_index().and_then(|bi| {
-            let b = &self.boards[bi];
-            let eid = b.selected_entity?;
-            let ent = b.current_space().entities.get(eid as usize)?;
-            let layer = b.asset.layers.get(ent.layer_idx as usize)?;
-            Some((bi, b.asset.units, eid, ent.clone(), layer.clone()))
+            let cad = self.boards[bi].as_cad()?;
+            let eid = cad.selected_entity?;
+            let ent = cad.current_space().entities.get(eid as usize)?;
+            let layer = cad.asset.layers.get(ent.layer_idx as usize)?;
+            Some((bi, cad.asset.units, eid, ent.clone(), layer.clone()))
         });
 
         let selected_layer_info = if selected_entity_info.is_none() {
             self.active_board_index().and_then(|bi| {
-                let b = &self.boards[bi];
-                let li = b.selected_layer?;
-                let layer = b.asset.layers.get(li)?;
-                let is_vis = b.layer_visible.get(li).copied().unwrap_or(true);
+                let cad = self.boards[bi].as_cad()?;
+                let li = cad.selected_layer?;
+                let layer = cad.asset.layers.get(li)?;
+                let is_vis = cad.layer_visible.get(li).copied().unwrap_or(true);
                 Some((bi, li, is_vis, layer.clone()))
             })
         } else {
@@ -1701,7 +2420,9 @@ impl CadViewerApp {
                                         if mini_icon_btn(ui, &p, "×", false, "取消选中 (Esc)")
                                             .clicked()
                                         {
-                                            self.boards[bi].selected_entity = None;
+                                            if let Some(cad) = self.boards[bi].as_cad_mut() {
+                                                cad.selected_entity = None;
+                                            }
                                         }
                                     },
                                 );
@@ -1842,10 +2563,12 @@ impl CadViewerApp {
                                     )
                                     .clicked()
                                 {
-                                    if let Some(slot) = self.boards[bi].layer_visible.get_mut(lidx) {
-                                        *slot = false;
+                                    if let Some(cad) = self.boards[bi].as_cad_mut() {
+                                        if let Some(slot) = cad.layer_visible.get_mut(lidx) {
+                                            *slot = false;
+                                        }
+                                        cad.selected_entity = None;
                                     }
-                                    self.boards[bi].selected_entity = None;
                                 }
                                 if ui
                                     .add(
@@ -1856,10 +2579,10 @@ impl CadViewerApp {
                                     )
                                     .clicked()
                                 {
-                                    for (i, v) in
-                                        self.boards[bi].layer_visible.iter_mut().enumerate()
-                                    {
-                                        *v = i == lidx;
+                                    if let Some(cad) = self.boards[bi].as_cad_mut() {
+                                        for (i, v) in cad.layer_visible.iter_mut().enumerate() {
+                                            *v = i == lidx;
+                                        }
                                     }
                                 }
                             });
@@ -1896,7 +2619,9 @@ impl CadViewerApp {
                                         if mini_icon_btn(ui, &p, "×", false, "取消选中 (Esc)")
                                             .clicked()
                                         {
-                                            self.boards[bi].selected_layer = None;
+                                            if let Some(cad) = self.boards[bi].as_cad_mut() {
+                                                cad.selected_layer = None;
+                                            }
                                         }
                                     },
                                 );
@@ -1994,8 +2719,10 @@ impl CadViewerApp {
                                     )
                                     .clicked()
                                 {
-                                    if let Some(slot) = self.boards[bi].layer_visible.get_mut(li) {
-                                        *slot = !*slot;
+                                    if let Some(cad) = self.boards[bi].as_cad_mut() {
+                                        if let Some(slot) = cad.layer_visible.get_mut(li) {
+                                            *slot = !*slot;
+                                        }
                                     }
                                 }
                                 if ui
@@ -2007,10 +2734,10 @@ impl CadViewerApp {
                                     )
                                     .clicked()
                                 {
-                                    for (i, v) in
-                                        self.boards[bi].layer_visible.iter_mut().enumerate()
-                                    {
-                                        *v = i == li;
+                                    if let Some(cad) = self.boards[bi].as_cad_mut() {
+                                        for (i, v) in cad.layer_visible.iter_mut().enumerate() {
+                                            *v = i == li;
+                                        }
                                     }
                                 }
                                 if ui
@@ -2022,8 +2749,10 @@ impl CadViewerApp {
                                     )
                                     .clicked()
                                 {
-                                    for v in &mut self.boards[bi].layer_visible {
-                                        *v = true;
+                                    if let Some(cad) = self.boards[bi].as_cad_mut() {
+                                        for v in &mut cad.layer_visible {
+                                            *v = true;
+                                        }
                                     }
                                 }
                             });
@@ -2203,7 +2932,7 @@ impl CadViewerApp {
                         ui.label(egui::RichText::new(name).size(11.5).color(p.text_muted));
                     } else {
                         ui.label(
-                            egui::RichText::new("中键/右键平移 · 滚轮缩放 · Tab 极简模式 · 拖放 DWG / DXF / 文件夹")
+                            egui::RichText::new("中键/右键平移 · 滚轮缩放 · Tab 极简模式 · 拖放 DWG / DXF / PDF / 图片")
                                 .size(11.5)
                                 .color(p.text_muted),
                         );
@@ -2235,19 +2964,56 @@ impl CadViewerApp {
                             subtle_vsep(ui, &p);
                         }
                         if let Some(bi) = self.active_board_index() {
-                            let b = &self.boards[bi];
-                            let sp = b.current_space();
+                            let summary = match &self.boards[bi].content {
+                                BoardContent::Cad(cad) => {
+                                    let sp = cad.current_space();
+                                    format!(
+                                        "{} · {} · {} 线段 · {} 文字 · {:.1}ms",
+                                        cad.asset.version,
+                                        sp.name,
+                                        sp.segments.len(),
+                                        sp.texts.len(),
+                                        cad.asset.load_ms
+                                    )
+                                }
+                                BoardContent::Raster(r) => {
+                                    let dims = r.active_page_dims();
+                                    match r.asset.kind {
+                                        RasterKind::Pdf => {
+                                            let total = r.asset.page_count();
+                                            if total > 1 {
+                                                format!(
+                                                    "PDF · 第 {}/{} 页 · {}×{} px · {:.1}ms",
+                                                    r.active_page + 1,
+                                                    total,
+                                                    dims[0],
+                                                    dims[1],
+                                                    r.asset.load_ms
+                                                )
+                                            } else {
+                                                format!(
+                                                    "PDF · {}×{} px · {:.1}ms",
+                                                    dims[0], dims[1], r.asset.load_ms
+                                                )
+                                            }
+                                        }
+                                        RasterKind::Image => {
+                                            let orig = r.asset.page_size(0);
+                                            format!(
+                                                "{} · {:.0}×{:.0} px · {:.1}ms",
+                                                r.asset.format_badge,
+                                                orig[0],
+                                                orig[1],
+                                                r.asset.load_ms
+                                            )
+                                        }
+                                    }
+                                }
+                            };
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "{} · {} · {} 线段 · {} 文字 · {:.1}ms",
-                                    b.asset.version,
-                                    sp.name,
-                                    sp.segments.len(),
-                                    sp.texts.len(),
-                                    b.asset.load_ms
-                                ))
-                                .size(11.5)
-                                .color(p.text_muted),
+                                egui::RichText::new(summary)
+                                    .size(11.5)
+                                    .color(p.text_muted),
                             );
                         }
                     });
@@ -2263,8 +3029,12 @@ impl CadViewerApp {
             self.show_export_dialog = false;
             return;
         };
-        let board_name = self.boards[bi].asset.name.clone();
-        let space_name = self.boards[bi].current_space().name.clone();
+        let Some(cad) = self.boards[bi].as_cad() else {
+            self.show_export_dialog = false;
+            return;
+        };
+        let board_name = cad.asset.name.clone();
+        let space_name = cad.current_space().name.clone();
 
         let mut open = self.show_export_dialog;
         let mut trigger_export = false;
@@ -2350,11 +3120,14 @@ impl CadViewerApp {
 
     fn execute_export(&mut self, bi: usize, frame: &eframe::Frame) {
         let board = &self.boards[bi];
-        let stem = Path::new(&board.asset.name)
+        let Some(cad) = board.as_cad() else {
+            return;
+        };
+        let stem = Path::new(&cad.asset.name)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("drawing");
-        let sp = board.current_space();
+        let sp = cad.current_space();
 
         let region_local = match self.export_scope {
             ExportScope::FullExtents => None,
@@ -2391,9 +3164,9 @@ impl CadViewerApp {
                         margin_mm: 10.0,
                     };
                     match export_space_to_pdf(
-                        &board.asset,
-                        board.active_space,
-                        &board.layer_visible,
+                        &cad.asset,
+                        cad.active_space,
+                        &cad.layer_visible,
                         &opts,
                         self.cjk_font.as_deref(),
                         &path,
@@ -2429,9 +3202,9 @@ impl CadViewerApp {
                         match export_space_to_png(
                             &rs.device,
                             &rs.queue,
-                            &board.asset,
-                            board.active_space,
-                            &board.layer_visible,
+                            &cad.asset,
+                            cad.active_space,
+                            &cad.layer_visible,
                             &opts,
                             self.cjk_font.clone(),
                             &path,
@@ -2461,8 +3234,16 @@ impl CadViewerApp {
         let candidates: Vec<(u64, String)> = self
             .boards
             .iter()
-            .filter(|b| !b.asset.is_diff)
-            .map(|b| (b.id, format!("{} [{}]", b.asset.name, b.current_space().name)))
+            .filter_map(|b| {
+                let cad = b.as_cad()?;
+                if cad.asset.is_diff {
+                    return None;
+                }
+                Some((
+                    b.id,
+                    format!("{} [{}]", cad.asset.name, cad.current_space().name),
+                ))
+            })
             .collect();
         if candidates.len() < 2 {
             self.show_diff_dialog = false;
@@ -2572,9 +3353,9 @@ impl CadViewerApp {
         let (Some(bid), Some(tid)) = (self.diff_base_board, self.diff_target_board) else {
             return;
         };
-        let (Some(base_b), Some(target_b)) = (
-            self.boards.iter().find(|b| b.id == bid),
-            self.boards.iter().find(|b| b.id == tid),
+        let (Some(base_cad), Some(target_cad)) = (
+            self.boards.iter().find(|b| b.id == bid).and_then(|b| b.as_cad()),
+            self.boards.iter().find(|b| b.id == tid).and_then(|b| b.as_cad()),
         ) else {
             return;
         };
@@ -2584,21 +3365,23 @@ impl CadViewerApp {
             tolerance: self.diff_tolerance,
         };
         let (diff_asset, stats) = compute_diff_asset(
-            &base_b.asset,
-            base_b.active_space,
-            &base_b.layer_visible,
-            &target_b.asset,
-            target_b.active_space,
-            &target_b.layer_visible,
+            &base_cad.asset,
+            base_cad.active_space,
+            &base_cad.layer_visible,
+            &target_cad.asset,
+            target_cad.active_space,
+            &target_cad.layer_visible,
             &opts,
         );
         let diff_arc = Arc::new(diff_asset);
         let id = self.next_board_id;
         self.next_board_id += 1;
 
-        let temp = DrawingBoard::new(id, Arc::clone(&diff_arc), [0.0, 0.0]);
+        let temp = DrawingBoard::new_cad(id, Arc::clone(&diff_arc), [0.0, 0.0]);
         let pos = next_board_placement(&self.boards, temp.canvas_size());
-        let board = DrawingBoard::new(id, Arc::clone(&diff_arc), pos);
+        let mut board = DrawingBoard::new_cad(id, Arc::clone(&diff_arc), pos);
+        board.load_seq = self.next_load_seq;
+        self.next_load_seq += 1;
         fit_camera_to_board(&mut self.camera, &board, self.last_canvas_rect);
 
         self.pending_gpu_uploads.push((id, diff_arc));
@@ -3043,6 +3826,8 @@ impl CadViewerApp {
                                 "画布与图层",
                                 &[
                                     ("中键 / 右键 / Space+左键", "平移无限画布（滚轮以光标为中心缩放）"),
+                                    ("左键拖拽画布", "自由框选多张图纸（批量复制名称 / 关闭）"),
+                                    ("PageUp / PageDown", "多页 PDF 画板快速切换上下页"),
                                     ("单击 / 双击图层行", "画布高亮选中图层 / 孤立仅显示该图层"),
                                     ("Esc", "取消测量、清除选中或关闭当前弹窗"),
                                 ],
@@ -3088,6 +3873,222 @@ impl CadViewerApp {
 
         if close_now || modal.should_close() {
             self.show_about_dialog = false;
+        }
+    }
+
+    fn draw_clear_all_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_clear_all_dialog {
+            return;
+        }
+        if self.boards.is_empty() {
+            self.show_clear_all_dialog = false;
+            return;
+        }
+        let p = ThemePalette::for_mode(self.dark_theme);
+        let backdrop = if self.dark_theme {
+            Color32::from_rgba_unmultiplied(0, 0, 0, 128)
+        } else {
+            Color32::from_rgba_unmultiplied(15, 23, 42, 72)
+        };
+        let card_shadow = egui::epaint::Shadow {
+            offset: [0, 12],
+            blur: 32,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, if self.dark_theme { 150 } else { 42 }),
+        };
+        let modal_frame = egui::Frame::new()
+            .fill(p.surface_elevated)
+            .stroke(Stroke::new(1.0, p.border_strong))
+            .corner_radius(CornerRadius::same(12))
+            .shadow(card_shadow)
+            .inner_margin(egui::Margin::same(18));
+
+        let board_count = self.boards.len();
+        let mut cancel_now = false;
+        let mut confirm_now = false;
+
+        let modal = egui::Modal::new(egui::Id::new("clear_all_boards_modal"))
+            .frame(modal_frame)
+            .backdrop_color(backdrop)
+            .show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("清空全部图纸")
+                            .size(15.5)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if mini_icon_btn(ui, &p, "×", false, "取消 (Esc)").clicked() {
+                            cancel_now = true;
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "确定要清空画布中的全部 {} 张图纸并释放内存吗？",
+                        board_count
+                    ))
+                    .size(12.5)
+                    .color(p.text_secondary),
+                );
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let danger_bg = Color32::from_rgba_unmultiplied(
+                            220,
+                            38,
+                            38,
+                            if self.dark_theme { 56 } else { 24 },
+                        );
+                        let danger_border = Color32::from_rgba_unmultiplied(
+                            239,
+                            68,
+                            68,
+                            if self.dark_theme { 160 } else { 110 },
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("确认清空")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(p.danger),
+                                )
+                                .fill(danger_bg)
+                                .stroke(Stroke::new(1.0, danger_border))
+                                .min_size(Vec2::new(82.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            confirm_now = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("取消")
+                                        .size(12.5)
+                                        .color(p.text_primary),
+                                )
+                                .min_size(Vec2::new(68.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            cancel_now = true;
+                        }
+                    });
+                });
+            });
+
+        if confirm_now {
+            self.clear_all_boards();
+            self.show_clear_all_dialog = false;
+        } else if cancel_now || modal.should_close() {
+            self.show_clear_all_dialog = false;
+        }
+    }
+
+    /// 框选多张图纸时在画布底部居中浮出的零抖动批量操作胶囊（不遮挡画板标题栏）
+    fn draw_multi_select_bar(&mut self, ctx: &egui::Context) {
+        let count = self.selected_boards.len();
+        if count < 2 {
+            return;
+        }
+        let p = ThemePalette::for_mode(self.dark_theme);
+        let bg = if self.dark_theme {
+            Color32::from_rgba_unmultiplied(25, 29, 38, 244)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 248)
+        };
+        let shadow = egui::epaint::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, if self.dark_theme { 115 } else { 28 }),
+        };
+        let screen_cx = ctx.content_rect().center().x;
+        let canvas_cx = self.last_canvas_rect.center().x;
+        let offset_x = canvas_cx - screen_cx;
+        let bottom_offset = if self.zen_mode { -18.0 } else { -44.0 };
+
+        let mut copy_all = false;
+        let mut close_selected = false;
+        let mut clear_sel = false;
+
+        egui::Area::new(egui::Id::new("multi_select_bar"))
+            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(offset_x, bottom_offset))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0, p.accent_border))
+                    .corner_radius(CornerRadius::same(18))
+                    .shadow(shadow)
+                    .inner_margin(egui::Margin::symmetric(12, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            paint_pill(
+                                ui,
+                                p.accent_soft,
+                                Some(p.accent_border),
+                                p.accent_text,
+                                &format!("已选 {} 张", count),
+                            );
+                            subtle_vsep(ui, &p);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("复制全部名称")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(p.accent_text),
+                                    )
+                                    .fill(p.accent_soft)
+                                    .stroke(Stroke::new(1.0, p.accent_border))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(92.0, 24.0)),
+                                )
+                                .on_hover_text("按画布顺序换行复制全部选中图纸名称 (Ctrl+C)")
+                                .clicked()
+                            {
+                                copy_all = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("关闭选中")
+                                            .size(12.0)
+                                            .color(p.danger),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(62.0, 24.0)),
+                                )
+                                .on_hover_text("关闭当前选中的全部图纸")
+                                .clicked()
+                            {
+                                close_selected = true;
+                            }
+                            if mini_icon_btn(ui, &p, "×", false, "取消多选 (Esc)").clicked() {
+                                clear_sel = true;
+                            }
+                        });
+                    });
+            });
+
+        if copy_all {
+            self.copy_selected_board_names();
+        }
+        if close_selected {
+            self.close_selected_boards();
+        }
+        if clear_sel {
+            self.selected_boards.clear();
         }
     }
 
@@ -3204,7 +4205,7 @@ impl CadViewerApp {
     }
 
     fn process_pending_clipboard(&mut self, frame: &eframe::Frame) {
-        let mut target: Option<(usize, [f32; 4])> = None;
+        let mut target_screen: Option<(usize, Rect)> = None;
 
         if let Some(sel_rect) = self.pending_snip_rect.take() {
             // 找到与框选区域相交面积最大的画板
@@ -3220,20 +4221,9 @@ impl CadViewerApp {
                 }
             }
             if let Some((bi, _, inter)) = best {
-                let b = &self.boards[bi];
-                let tl = b.screen_to_local(inter.min, &self.camera, self.last_canvas_rect);
-                let br = b.screen_to_local(inter.max, &self.camera, self.last_canvas_rect);
-                target = Some((
-                    bi,
-                    [
-                        tl[0].min(br[0]),
-                        tl[1].min(br[1]),
-                        tl[0].max(br[0]),
-                        tl[1].max(br[1]),
-                    ],
-                ));
+                target_screen = Some((bi, inter));
             } else {
-                self.status_toast = Some("选区未覆盖任何图纸画板，已取消截图".to_string());
+                self.status_toast = Some("选区未覆盖任何画板，已取消截图".to_string());
                 return;
             }
         } else if self.pending_copy_active_view {
@@ -3243,30 +4233,61 @@ impl CadViewerApp {
                 let br = b.screen_rect(&self.camera, self.last_canvas_rect);
                 let vis = br.intersect(self.last_canvas_rect);
                 if vis.width() > 4.0 && vis.height() > 4.0 {
-                    let tl = b.screen_to_local(vis.min, &self.camera, self.last_canvas_rect);
-                    let br_pt = b.screen_to_local(vis.max, &self.camera, self.last_canvas_rect);
-                    target = Some((
-                        bi,
-                        [
-                            tl[0].min(br_pt[0]),
-                            tl[1].min(br_pt[1]),
-                            tl[0].max(br_pt[0]),
-                            tl[1].max(br_pt[1]),
-                        ],
-                    ));
+                    target_screen = Some((bi, vis));
                 }
             }
         }
 
-        let Some((bi, region_local)) = target else {
+        let Some((bi, sub_rect)) = target_screen else {
             return;
         };
+
+        let board = &self.boards[bi];
+        // 1. 图片 / PDF 光栅画板：直接从原分辨率 RGBA 精准裁切，零失真写入剪贴板
+        if !board.is_cad() {
+            if let Some((w, h, rgba)) =
+                board.crop_raster_region_rgba(sub_rect, &self.camera, self.last_canvas_rect)
+            {
+                let clip_img = arboard::ImageData {
+                    width: w as usize,
+                    height: h as usize,
+                    bytes: Cow::Owned(rgba),
+                };
+                match arboard::Clipboard::new().and_then(|mut cb| cb.set_image(clip_img)) {
+                    Ok(()) => {
+                        self.status_toast = Some(format!(
+                            "已复制高清区域截图到剪贴板 ({}x{})，可直接 Ctrl+V 粘贴",
+                            w, h
+                        ));
+                    }
+                    Err(e) => {
+                        self.status_toast = Some(format!("写入系统剪贴板失败: {}", e));
+                    }
+                }
+            } else {
+                self.status_toast = Some("当前页面仍在渲染中，请稍后再试".to_string());
+            }
+            return;
+        }
+
+        // 2. CAD 矢量画板：走 wgpu 高清离屏矢量渲染
+        let Some(cad) = board.as_cad() else {
+            return;
+        };
+        let tl = board.screen_to_local(sub_rect.min, &self.camera, self.last_canvas_rect);
+        let br = board.screen_to_local(sub_rect.max, &self.camera, self.last_canvas_rect);
+        let region_local = [
+            tl[0].min(br[0]),
+            tl[1].min(br[1]),
+            tl[0].max(br[0]),
+            tl[1].max(br[1]),
+        ];
+
         let Some(rs) = frame.wgpu_render_state() else {
             self.status_toast = Some("GPU 渲染上下文不可用，无法截图".to_string());
             return;
         };
 
-        let board = &self.boards[bi];
         let style = if self.monochrome_preview {
             ExportStyle::WhiteMonochrome
         } else if self.dark_theme {
@@ -3283,9 +4304,9 @@ impl CadViewerApp {
         match render_space_to_rgba(
             &rs.device,
             &rs.queue,
-            &board.asset,
-            board.active_space,
-            &board.layer_visible,
+            &cad.asset,
+            cad.active_space,
+            &cad.layer_visible,
             &opts,
             self.cjk_font.clone(),
         ) {
@@ -3364,10 +4385,13 @@ impl CadViewerApp {
                     self.camera.center[1] += delta.y as f64 / self.camera.zoom;
                 }
 
-                // 3. 框选高清截图模式 / 画板标题栏拖拽与按钮点击
+                // 3. 框选高清截图模式 / 画板标题栏拖拽与按钮点击 / 左键自由框选多张图纸
                 let mut close_req: Option<u64> = None;
                 let mut focus_req: Option<usize> = None;
+                let mut copy_name_req: Option<String> = None;
                 let mut title_consumed_click = false;
+                let mut marquee_just_finished = false;
+                let cmd_down = ui.input(|i| i.modifiers.command);
 
                 if self.tool == ToolMode::SnipClipboard && !space_down {
                     if pointer_over_canvas {
@@ -3391,7 +4415,7 @@ impl CadViewerApp {
                         }
                     }
                 } else if let Some(pos) = pointer_pos {
-                    // 开始拖拽画板标题栏
+                    // 开始拖拽画板标题栏或点击标题栏右侧快捷按钮（复制名称 / 聚焦 / 关闭）
                     if pointer_over_canvas
                         && ui.input(|i| i.pointer.primary_pressed())
                         && !space_down
@@ -3399,7 +4423,6 @@ impl CadViewerApp {
                         for (idx, b) in self.boards.iter().enumerate().rev() {
                             let tr = b.title_bar_rect(&self.camera, rect);
                             if tr.contains(pos) {
-                                // 检查是否点中右侧按钮（关闭 / 聚焦）
                                 let close_r = Rect::from_min_max(
                                     Pos2::new(tr.max.x - 24.0, tr.min.y),
                                     tr.max,
@@ -3408,13 +4431,28 @@ impl CadViewerApp {
                                     Pos2::new(tr.max.x - 48.0, tr.min.y),
                                     Pos2::new(tr.max.x - 24.0, tr.max.y),
                                 );
+                                let copy_r = Rect::from_min_max(
+                                    Pos2::new(tr.max.x - 72.0, tr.min.y),
+                                    Pos2::new(tr.max.x - 48.0, tr.max.y),
+                                );
                                 self.active_board_id = Some(b.id);
                                 title_consumed_click = true;
-                                if close_r.contains(pos) {
+                                if tr.width() >= 96.0 && close_r.contains(pos) {
                                     close_req = Some(b.id);
-                                } else if focus_r.contains(pos) {
+                                } else if tr.width() >= 96.0 && focus_r.contains(pos) {
                                     focus_req = Some(idx);
+                                } else if tr.width() >= 120.0 && copy_r.contains(pos) {
+                                    copy_name_req = Some(b.display_name().to_string());
+                                } else if cmd_down || shift_down {
+                                    if let Some(p_idx) =
+                                        self.selected_boards.iter().position(|&id| id == b.id)
+                                    {
+                                        self.selected_boards.remove(p_idx);
+                                    } else {
+                                        self.selected_boards.push(b.id);
+                                    }
                                 } else {
+                                    self.selected_boards.clear();
                                     let c = self.camera.screen_to_canvas(pos, rect);
                                     let offset = [b.canvas_center[0] - c[0], b.canvas_center[1] - c[1]];
                                     self.dragging_board = Some((b.id, offset));
@@ -3422,12 +4460,64 @@ impl CadViewerApp {
                                 break;
                             }
                         }
+
+                        // 选择模式下，未点中画板标题栏时按住左键可自由拉出矩形框选多张图纸
+                        if !title_consumed_click
+                            && self.tool == ToolMode::Select
+                            && rect.contains(pos)
+                        {
+                            self.marquee_drag_start = Some(pos);
+                            self.marquee_base_selection = if shift_down || cmd_down {
+                                self.selected_boards.clone()
+                            } else {
+                                Vec::new()
+                            };
+                        }
+                    }
+
+                    // 实时更新自由框选状态（拖动距离 >= 6px 视为有效框选，避免误伤短点击选图元）
+                    if let Some(start) = self.marquee_drag_start {
+                        let moved = (pos - start).length();
+                        if ui.input(|i| i.pointer.primary_down()) {
+                            if moved >= 6.0 {
+                                let sel = Rect::from_two_pos(start, pos).intersect(rect);
+                                let mut next_sel = self.marquee_base_selection.clone();
+                                for b in &self.boards {
+                                    let br = b.screen_rect(&self.camera, rect);
+                                    let tr = b.title_bar_rect(&self.camera, rect);
+                                    if br.intersects(sel) || tr.intersects(sel) {
+                                        if !next_sel.contains(&b.id) {
+                                            next_sel.push(b.id);
+                                        }
+                                    }
+                                }
+                                self.selected_boards = next_sel;
+                                if let Some(&first_id) = self.selected_boards.first() {
+                                    self.active_board_id = Some(first_id);
+                                    for b in &mut self.boards {
+                                        if let Some(cad) = b.as_cad_mut() {
+                                            cad.selected_entity = None;
+                                            cad.selected_layer = None;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            self.marquee_drag_start = None;
+                            self.marquee_base_selection.clear();
+                            if moved >= 6.0 {
+                                marquee_just_finished = true;
+                            }
+                        }
                     }
 
                     // 双击画板标题栏一键聚焦全屏
                     if response.double_clicked() {
                         for (idx, b) in self.boards.iter().enumerate().rev() {
-                            if b.title_bar_rect(&self.camera, rect).contains(pos) {
+                            let tr = b.title_bar_rect(&self.camera, rect);
+                            let in_action_btns =
+                                tr.width() >= 120.0 && pos.x >= tr.max.x - 72.0;
+                            if tr.contains(pos) && !in_action_btns {
                                 self.active_board_id = Some(b.id);
                                 focus_req = Some(idx);
                                 title_consumed_click = true;
@@ -3435,6 +4525,32 @@ impl CadViewerApp {
                             }
                         }
                     }
+
+                    // 鼠标悬停画板顶栏快捷按钮时显示手型光标
+                    if pointer_over_canvas
+                        && self.dragging_board.is_none()
+                        && self.marquee_drag_start.is_none()
+                    {
+                        for b in self.boards.iter().rev() {
+                            let tr = b.title_bar_rect(&self.camera, rect);
+                            if tr.contains(pos) {
+                                let btn_min_x = if tr.width() >= 120.0 {
+                                    tr.max.x - 72.0
+                                } else if tr.width() >= 96.0 {
+                                    tr.max.x - 48.0
+                                } else {
+                                    tr.max.x
+                                };
+                                if pos.x >= btn_min_x {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                } else if !ui.input(|i| i.pointer.primary_down()) {
+                    self.marquee_drag_start = None;
+                    self.marquee_base_selection.clear();
                 }
 
                 if let Some((drag_id, offset)) = self.dragging_board {
@@ -3450,6 +4566,9 @@ impl CadViewerApp {
                     }
                 }
 
+                if let Some(name) = copy_name_req {
+                    self.copy_text_to_clipboard(name.clone(), format!("已复制图纸名称: {}", name));
+                }
                 if let Some(idx) = focus_req {
                     if let Some(b) = self.boards.get(idx) {
                         fit_camera_to_board(&mut self.camera, b, rect);
@@ -3469,22 +4588,24 @@ impl CadViewerApp {
                         for (idx, b) in self.boards.iter().enumerate().rev() {
                             if b.screen_rect(&self.camera, rect).contains(pos) {
                                 hovered_board_idx = Some(idx);
-                                let local = b.screen_to_local(pos, &self.camera, rect);
-                                let sp = b.current_space();
-                                let world = sp.local_to_world(local);
-                                self.hover_world_coord = Some((b.asset.name.clone(), world));
+                                if let Some(cad) = b.as_cad() {
+                                    let local = b.screen_to_local(pos, &self.camera, rect);
+                                    let sp = cad.current_space();
+                                    let world = sp.local_to_world(local);
+                                    self.hover_world_coord = Some((cad.asset.name.clone(), world));
 
-                                if self.osnap_enabled
-                                    && matches!(
-                                        self.tool,
-                                        ToolMode::MeasureDistance | ToolMode::MeasureArea
-                                    )
-                                {
-                                    let tol = b.local_units_per_logical_px(&self.camera) * 12.0;
-                                    if let Some(snap) =
-                                        find_snap_point(sp, &b.layer_visible, local, tol)
+                                    if self.osnap_enabled
+                                        && matches!(
+                                            self.tool,
+                                            ToolMode::MeasureDistance | ToolMode::MeasureArea
+                                        )
                                     {
-                                        self.hover_snap = Some((b.id, snap.pos_local, snap.kind));
+                                        let tol = b.local_units_per_logical_px(&self.camera) * 12.0;
+                                        if let Some(snap) =
+                                            find_snap_point(sp, &cad.layer_visible, local, tol)
+                                        {
+                                            self.hover_snap = Some((b.id, snap.pos_local, snap.kind));
+                                        }
                                     }
                                 }
                                 break;
@@ -3497,132 +4618,166 @@ impl CadViewerApp {
                 if response.clicked_by(egui::PointerButton::Primary)
                     && !space_down
                     && !title_consumed_click
+                    && !marquee_just_finished
                 {
                     if let (Some(pos), Some(bi)) = (pointer_pos, hovered_board_idx) {
                         let board_id = self.boards[bi].id;
-                        let active_space = self.boards[bi].active_space;
                         self.active_board_id = Some(board_id);
-
-                        let raw_local = self.boards[bi].screen_to_local(pos, &self.camera, rect);
-                        let snapped_local = self
-                            .hover_snap
-                            .and_then(|(sid, p, _)| if sid == board_id { Some(p) } else { None })
-                            .unwrap_or(raw_local);
+                        let active_cad_space = self.boards[bi].as_cad().map(|c| c.active_space);
 
                         match self.tool {
                             ToolMode::Select => {
-                                let tol = self.boards[bi].local_units_per_logical_px(&self.camera) * 7.0;
-                                let hit = {
-                                    let b = &self.boards[bi];
-                                    hit_test_space(b.current_space(), &b.layer_visible, raw_local, tol)
+                                self.selected_boards.clear();
+                                let hit = if let Some(cad) = self.boards[bi].as_cad() {
+                                    let raw_local =
+                                        self.boards[bi].screen_to_local(pos, &self.camera, rect);
+                                    let tol =
+                                        self.boards[bi].local_units_per_logical_px(&self.camera) * 7.0;
+                                    hit_test_space(cad.current_space(), &cad.layer_visible, raw_local, tol)
+                                } else {
+                                    None
                                 };
                                 for (i, b) in self.boards.iter_mut().enumerate() {
-                                    b.selected_layer = None;
-                                    if i == bi {
-                                        b.selected_entity = hit.map(|h| h.entity_idx);
-                                    } else {
-                                        b.selected_entity = None;
+                                    if let Some(cad) = b.as_cad_mut() {
+                                        cad.selected_layer = None;
+                                        if i == bi {
+                                            cad.selected_entity = hit.map(|h| h.entity_idx);
+                                        } else {
+                                            cad.selected_entity = None;
+                                        }
                                     }
                                 }
                             }
                             ToolMode::MeasureDistance => {
-                                match self.measure_dist {
-                                    Some(ref mut md)
-                                        if md.board_id == board_id
-                                            && md.space_idx == active_space
-                                            && md.p1.is_none() =>
-                                    {
-                                        let final_p1 = if ortho_active {
-                                            apply_ortho_constraint(md.p0, snapped_local).0
-                                        } else {
-                                            snapped_local
-                                        };
-                                        md.p1 = Some(final_p1);
-                                    }
-                                    _ => {
-                                        self.measure_dist = Some(MeasureDistanceState {
-                                            board_id,
-                                            space_idx: active_space,
-                                            p0: snapped_local,
-                                            p1: None,
-                                        });
-                                    }
-                                }
-                            }
-                            ToolMode::MeasureArea => {
-                                // 未开始描点时按住 Shift，或随时按住 Alt，点击闭合图元可直接读取精确面积；
-                                // 正在描点过程中按住 Shift（或开启 F8 正交）则自动锁定当前边为水平或垂直。
-                                let drawing_open_poly = self.measure_area.as_ref().is_some_and(|ma| {
-                                    ma.board_id == board_id
-                                        && ma.space_idx == active_space
-                                        && !ma.closed
-                                        && !ma.points.is_empty()
-                                });
-                                let pick_closed_entity = alt_down || (shift_down && !drawing_open_poly);
-                                if pick_closed_entity {
-                                    let tol =
-                                        self.boards[bi].local_units_per_logical_px(&self.camera) * 7.0;
-                                    let b = &self.boards[bi];
-                                    if let Some(hit) = hit_test_space(
-                                        b.current_space(),
-                                        &b.layer_visible,
-                                        raw_local,
-                                        tol,
-                                    ) {
-                                        let ent = &b.current_space().entities[hit.entity_idx as usize];
-                                        if let Some(area) = ent.area {
-                                            let a_str = self.format_area(area, b.asset.units);
-                                            let l_str = ent
-                                                .length
-                                                .map(|l| format!(" | 周长: {}", self.format_length(l, b.asset.units)))
-                                                .unwrap_or_default();
-                                            self.entity_area_toast = Some(format!(
-                                                "闭合图元面积 ({}): {}{}",
-                                                ent.kind.label_zh(),
-                                                a_str,
-                                                l_str
-                                            ));
-                                            self.boards[bi].selected_entity = Some(hit.entity_idx);
-                                            self.boards[bi].selected_layer = None;
-                                        }
-                                    }
-                                } else {
-                                    self.entity_area_toast = None;
-                                    match self.measure_area {
-                                        Some(ref mut ma)
-                                            if ma.board_id == board_id
-                                                && ma.space_idx == active_space
-                                                && !ma.closed =>
+                                if let Some(active_space) = active_cad_space {
+                                    let raw_local =
+                                        self.boards[bi].screen_to_local(pos, &self.camera, rect);
+                                    let snapped_local = self
+                                        .hover_snap
+                                        .and_then(|(sid, p, _)| if sid == board_id { Some(p) } else { None })
+                                        .unwrap_or(raw_local);
+                                    match self.measure_dist {
+                                        Some(ref mut md)
+                                            if md.board_id == board_id
+                                                && md.space_idx == active_space
+                                                && md.p1.is_none() =>
                                         {
-                                            let next_pt = if ortho_active {
-                                                if let Some(&prev) = ma.points.last() {
-                                                    apply_ortho_constraint(prev, snapped_local).0
-                                                } else {
-                                                    snapped_local
-                                                }
+                                            let final_p1 = if ortho_active {
+                                                apply_ortho_constraint(md.p0, snapped_local).0
                                             } else {
                                                 snapped_local
                                             };
-                                            ma.points.push(next_pt);
+                                            md.p1 = Some(final_p1);
                                         }
                                         _ => {
-                                            self.measure_area = Some(MeasureAreaState {
+                                            self.measure_dist = Some(MeasureDistanceState {
                                                 board_id,
                                                 space_idx: active_space,
-                                                points: vec![snapped_local],
-                                                closed: false,
+                                                p0: snapped_local,
+                                                p1: None,
                                             });
                                         }
                                     }
+                                } else {
+                                    self.status_toast =
+                                        Some("精准矢量测量仅支持 DWG / DXF 图纸".to_string());
+                                }
+                            }
+                            ToolMode::MeasureArea => {
+                                if let Some(active_space) = active_cad_space {
+                                    let raw_local =
+                                        self.boards[bi].screen_to_local(pos, &self.camera, rect);
+                                    let snapped_local = self
+                                        .hover_snap
+                                        .and_then(|(sid, p, _)| if sid == board_id { Some(p) } else { None })
+                                        .unwrap_or(raw_local);
+                                    // 未开始描点时按住 Shift，或随时按住 Alt，点击闭合图元可直接读取精确面积；
+                                    // 正在描点过程中按住 Shift（或开启 F8 正交）则自动锁定当前边为水平或垂直。
+                                    let drawing_open_poly = self.measure_area.as_ref().is_some_and(|ma| {
+                                        ma.board_id == board_id
+                                            && ma.space_idx == active_space
+                                            && !ma.closed
+                                            && !ma.points.is_empty()
+                                    });
+                                    let pick_closed_entity = alt_down || (shift_down && !drawing_open_poly);
+                                    if pick_closed_entity {
+                                        let tol =
+                                            self.boards[bi].local_units_per_logical_px(&self.camera) * 7.0;
+                                        let hit_info = self.boards[bi].as_cad().and_then(|cad| {
+                                            let hit = hit_test_space(
+                                                cad.current_space(),
+                                                &cad.layer_visible,
+                                                raw_local,
+                                                tol,
+                                            )?;
+                                            let ent = &cad.current_space().entities[hit.entity_idx as usize];
+                                            let area = ent.area?;
+                                            Some((
+                                                hit.entity_idx,
+                                                ent.kind.label_zh(),
+                                                area,
+                                                ent.length,
+                                                cad.asset.units,
+                                            ))
+                                        });
+                                        if let Some((eid, kind_lbl, area, length, units)) = hit_info {
+                                            let a_str = self.format_area(area, units);
+                                            let l_str = length
+                                                .map(|l| format!(" | 周长: {}", self.format_length(l, units)))
+                                                .unwrap_or_default();
+                                            self.entity_area_toast = Some(format!(
+                                                "闭合图元面积 ({}): {}{}",
+                                                kind_lbl, a_str, l_str
+                                            ));
+                                            if let Some(cad) = self.boards[bi].as_cad_mut() {
+                                                cad.selected_entity = Some(eid);
+                                                cad.selected_layer = None;
+                                            }
+                                        }
+                                    } else {
+                                        self.entity_area_toast = None;
+                                        match self.measure_area {
+                                            Some(ref mut ma)
+                                                if ma.board_id == board_id
+                                                    && ma.space_idx == active_space
+                                                    && !ma.closed =>
+                                            {
+                                                let next_pt = if ortho_active {
+                                                    if let Some(&prev) = ma.points.last() {
+                                                        apply_ortho_constraint(prev, snapped_local).0
+                                                    } else {
+                                                        snapped_local
+                                                    }
+                                                } else {
+                                                    snapped_local
+                                                };
+                                                ma.points.push(next_pt);
+                                            }
+                                            _ => {
+                                                self.measure_area = Some(MeasureAreaState {
+                                                    board_id,
+                                                    space_idx: active_space,
+                                                    points: vec![snapped_local],
+                                                    closed: false,
+                                                });
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    self.status_toast =
+                                        Some("精准矢量测量仅支持 DWG / DXF 图纸".to_string());
                                 }
                             }
                             ToolMode::SnipClipboard => {}
                         }
                     } else if self.tool == ToolMode::Select {
-                        // 点击画布空白背景时清除当前图元与图层选中（悬浮卡片自动淡出，画布零抖动）
+                        // 点击画布空白背景时清除当前图元、图层与多选图纸（悬浮卡片自动淡出，画布零抖动）
+                        self.selected_boards.clear();
                         for b in &mut self.boards {
-                            b.selected_entity = None;
-                            b.selected_layer = None;
+                            if let Some(cad) = b.as_cad_mut() {
+                                cad.selected_entity = None;
+                                cad.selected_layer = None;
+                            }
                         }
                     }
                 }
@@ -3642,28 +4797,72 @@ impl CadViewerApp {
                 let painter = ui.painter_at(rect);
                 paint_canvas_dot_grid(&painter, rect, &self.camera, &p);
 
-                for b in &self.boards {
+                let has_multi_sel = !self.selected_boards.is_empty();
+                for b in &mut self.boards {
                     let br = b.screen_rect(&self.camera, rect);
                     if !br.intersects(rect) {
                         continue;
                     }
-                    let is_active = Some(b.id) == self.active_board_id;
+                    let is_multi_sel = self.selected_boards.contains(&b.id);
+                    let is_active = !has_multi_sel && Some(b.id) == self.active_board_id;
                     // 柔和多层弥散软阴影（营造工程图纸悬浮于画布工作台的层次感）
                     let shadow_outer = br.translate(Vec2::new(0.0, 3.0)).expand(5.0);
                     let shadow_inner = br.translate(Vec2::new(0.0, 1.5)).expand(2.0);
                     painter.rect_filled(shadow_outer, CornerRadius::same(7), p.board_shadow_outer);
                     painter.rect_filled(shadow_inner, CornerRadius::same(5), p.board_shadow_inner);
 
-                    painter.rect_filled(br, CornerRadius::same(4), board_bg);
-                    let border_col = if is_active {
+                    if is_multi_sel {
+                        painter.rect_filled(
+                            br.expand(4.0),
+                            CornerRadius::same(7),
+                            Color32::from_rgba_unmultiplied(59, 130, 246, if p.dark { 46 } else { 32 }),
+                        );
+                    }
+                    let card_fill = if b.as_raster().is_some_and(|r| r.asset.kind == RasterKind::Pdf) {
+                        Color32::WHITE
+                    } else {
+                        board_bg
+                    };
+                    painter.rect_filled(br, CornerRadius::same(4), card_fill);
+
+                    // 图片与系统原生 PDF 直接走 GPU 纹理高清绘制
+                    if !b.is_cad() {
+                        if let Some(tex_id) = b.ensure_active_raster_texture(&ctx) {
+                            painter.image(
+                                tex_id,
+                                br.shrink(1.0),
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        } else if let Some(r) = b.as_raster() {
+                            if br.width() >= 140.0 && br.height() >= 70.0 {
+                                painter.text(
+                                    br.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    format!("正在渲染第 {} 页...", r.active_page + 1),
+                                    FontId::proportional(13.0),
+                                    Color32::from_rgb(100, 116, 139),
+                                );
+                            }
+                        }
+                    }
+
+                    let border_col = if is_multi_sel || is_active {
                         p.accent
                     } else {
                         p.border_strong
                     };
+                    let border_w = if is_multi_sel {
+                        2.0
+                    } else if is_active {
+                        1.5
+                    } else {
+                        1.0
+                    };
                     painter.rect_stroke(
                         br,
                         CornerRadius::same(4),
-                        Stroke::new(if is_active { 1.5 } else { 1.0 }, border_col),
+                        Stroke::new(border_w, border_col),
                         StrokeKind::Outside,
                     );
                 }
@@ -3716,14 +4915,14 @@ impl CadViewerApp {
                     painter.text(
                         center - Vec2::new(0.0, 20.0),
                         egui::Align2::CENTER_CENTER,
-                        "拖放 DWG / DXF 图纸或 .zencad 工作台到此处",
+                        "拖放 DWG / DXF / PDF / 图片或 .zencad 工作台到此处",
                         FontId::proportional(17.5),
                         p.text_primary,
                     );
                     painter.text(
                         center + Vec2::new(0.0, 14.0),
                         egui::Align2::CENTER_CENTER,
-                        "无限画布多图并排 · 原生 SHX · 叠图比对 · Ctrl+Shift+C 框选截图 · Tab 极简模式",
+                        "无限画布多图混排 · 原生 SHX 与 PDF · 叠图比对 · Ctrl+Shift+C 框选截图 · Tab 极简模式",
                         FontId::proportional(12.0),
                         p.text_muted,
                     );
@@ -3764,13 +4963,18 @@ impl CadViewerApp {
         let p = ThemePalette::for_mode(self.dark_theme);
 
         // A. Figma 风格悬浮画板顶标签（清爽通透，支持拖拽移动 / 双击聚焦 / 定位 / 关闭）
+        let has_multi_sel = !self.selected_boards.is_empty();
         for b in &self.boards {
             let br = b.screen_rect(&self.camera, viewport);
             if !br.intersects(viewport) || br.width() < 70.0 {
                 continue;
             }
             let tr = b.title_bar_rect(&self.camera, viewport);
-            let is_active = Some(b.id) == self.active_board_id;
+            let is_active = if has_multi_sel {
+                self.selected_boards.contains(&b.id)
+            } else {
+                Some(b.id) == self.active_board_id
+            };
 
             let title_col = if is_active {
                 p.accent_text
@@ -3787,19 +4991,25 @@ impl CadViewerApp {
                 cursor_x += 13.0;
             }
 
-            // 空间小胶囊尺寸预计算（紧跟图纸名后，留出右侧按钮空间）
-            let space_name = &b.current_space().name;
+            // 空间 / 格式小胶囊尺寸预计算（紧跟文件名后，留出右侧按钮空间）
+            let badge_text = b.title_badge();
             let badge_galley = painter.layout_no_wrap(
-                space_name.clone(),
+                badge_text,
                 FontId::proportional(10.5),
                 if is_active { p.accent_text } else { p.text_muted },
             );
             let badge_w = badge_galley.size().x + 12.0;
-            let right_reserve = if tr.width() >= 96.0 { 54.0 } else { 6.0 };
+            let right_reserve = if tr.width() >= 120.0 {
+                78.0
+            } else if tr.width() >= 96.0 {
+                54.0
+            } else {
+                6.0
+            };
             let name_max_x = (tr.max.x - right_reserve - badge_w - 8.0).max(cursor_x + 20.0);
 
             let name_galley = painter.layout_no_wrap(
-                b.asset.name.clone(),
+                b.display_name().to_string(),
                 FontId::proportional(12.5),
                 title_col,
             );
@@ -3841,8 +5051,33 @@ impl CadViewerApp {
                 );
             }
 
-            // 右侧极简圆角按钮（定位 / 关闭），带实时 hover 反馈
+            // 右侧极简圆角按钮（复制图纸名称 / 定位 / 关闭），带实时 hover 反馈
             if tr.width() >= 96.0 {
+                if tr.width() >= 120.0 {
+                    let copy_r =
+                        Rect::from_center_size(Pos2::new(tr.max.x - 59.0, cy), Vec2::splat(20.0));
+                    let hover_copy = pointer_pos.is_some_and(|pt| copy_r.contains(pt));
+                    let icon_bg = if hover_copy {
+                        painter.rect_filled(copy_r, CornerRadius::same(4), p.surface_hover);
+                        p.surface_hover
+                    } else {
+                        p.canvas_bg
+                    };
+                    let icon_col = if hover_copy {
+                        p.accent_text
+                    } else {
+                        p.text_muted
+                    };
+                    paint_copy_icon(painter, copy_r.center(), icon_col, icon_bg);
+                    if hover_copy {
+                        paint_mini_tip(
+                            painter,
+                            Pos2::new(copy_r.center().x, copy_r.min.y - 12.0),
+                            "复制图纸名称",
+                        );
+                    }
+                }
+
                 let focus_r = Rect::from_center_size(Pos2::new(tr.max.x - 35.0, cy), Vec2::splat(20.0));
                 let close_r = Rect::from_center_size(Pos2::new(tr.max.x - 11.0, cy), Vec2::splat(20.0));
                 let hover_focus = pointer_pos.is_some_and(|pt| focus_r.contains(pt));
@@ -3875,51 +5110,55 @@ impl CadViewerApp {
                 );
             }
 
-            // 空布局 / 空空间居中极淡轻提示（不改变图纸结构，避免白纸引发误解）
-            let cur_sp = b.current_space();
-            let sp_empty = cur_sp.segments.is_empty()
-                && cur_sp.fill_vertices.is_empty()
-                && cur_sp.texts.is_empty()
-                && cur_sp.viewports.is_empty();
-            if sp_empty && br.width() >= 180.0 && br.height() >= 90.0 {
-                let model_has_content = b.asset.spaces.first().is_some_and(|m| {
-                    m.is_model
-                        && (!m.segments.is_empty()
-                            || !m.fill_vertices.is_empty()
-                            || !m.texts.is_empty())
-                });
-                let title = if cur_sp.is_model {
-                    "当前模型空间暂无图元".to_string()
-                } else {
-                    format!("{} 为空布局", cur_sp.name)
-                };
-                let subtitle = if !cur_sp.is_model && model_has_content {
-                    "图纸内容位于 Model 空间，可在左侧切回查看"
-                } else {
-                    "该空间未包含线段、文字或视口"
-                };
-                let board_clip = painter.with_clip_rect(br.intersect(viewport));
-                let center = br.center();
-                board_clip.text(
-                    center - Vec2::new(0.0, 11.0),
-                    egui::Align2::CENTER_CENTER,
-                    title,
-                    FontId::proportional(14.5),
-                    p.text_muted,
-                );
-                board_clip.text(
-                    center + Vec2::new(0.0, 12.0),
-                    egui::Align2::CENTER_CENTER,
-                    subtitle,
-                    FontId::proportional(12.0),
-                    p.text_muted.gamma_multiply(0.85),
-                );
+            // 空布局 / 空空间居中极淡轻提示（仅 CAD 画板，避免白纸引发误解）
+            if let Some(cad) = b.as_cad() {
+                let cur_sp = cad.current_space();
+                let sp_empty = cur_sp.segments.is_empty()
+                    && cur_sp.fill_vertices.is_empty()
+                    && cur_sp.texts.is_empty()
+                    && cur_sp.viewports.is_empty();
+                if sp_empty && br.width() >= 180.0 && br.height() >= 90.0 {
+                    let model_has_content = cad.asset.spaces.first().is_some_and(|m| {
+                        m.is_model
+                            && (!m.segments.is_empty()
+                                || !m.fill_vertices.is_empty()
+                                || !m.texts.is_empty())
+                    });
+                    let title = if cur_sp.is_model {
+                        "当前模型空间暂无图元".to_string()
+                    } else {
+                        format!("{} 为空布局", cur_sp.name)
+                    };
+                    let subtitle = if !cur_sp.is_model && model_has_content {
+                        "图纸内容位于 Model 空间，可在左侧切回查看"
+                    } else {
+                        "该空间未包含线段、文字或视口"
+                    };
+                    let board_clip = painter.with_clip_rect(br.intersect(viewport));
+                    let center = br.center();
+                    board_clip.text(
+                        center - Vec2::new(0.0, 11.0),
+                        egui::Align2::CENTER_CENTER,
+                        title,
+                        FontId::proportional(14.5),
+                        p.text_muted,
+                    );
+                    board_clip.text(
+                        center + Vec2::new(0.0, 12.0),
+                        egui::Align2::CENTER_CENTER,
+                        subtitle,
+                        FontId::proportional(12.0),
+                        p.text_muted.gamma_multiply(0.85),
+                    );
+                }
             }
         }
 
         // B. 文字搜索定位高亮框
         if let Some(hl) = self.search_highlight {
-            if let Some(b) = self.boards.iter().find(|b| b.id == hl.board_id && b.active_space == hl.space_idx) {
+            if let Some(b) = self.boards.iter().find(|b| {
+                b.id == hl.board_id && b.as_cad().is_some_and(|c| c.active_space == hl.space_idx)
+            }) {
                 let p0 = b.local_to_screen(hl.min, &self.camera, viewport);
                 let p1 = b.local_to_screen(hl.max, &self.camera, viewport);
                 let r = Rect::from_two_pos(p0, p1).expand(5.0);
@@ -3978,147 +5217,147 @@ impl CadViewerApp {
 
         // D. 测距覆盖层（支持 Shift 临时正交 / F8 常驻正交水平与垂直锁定，带正交垂足引导线）
         if let Some(ref md) = self.measure_dist {
-            if let Some(b) = self
-                .boards
-                .iter()
-                .find(|b| b.id == md.board_id && b.active_space == md.space_idx)
-            {
-                let p0_s = b.local_to_screen(md.p0, &self.camera, viewport);
-                let raw_target = md.p1.or_else(|| {
-                    self.hover_snap
-                        .and_then(|(sid, p, _)| if sid == b.id { Some(p) } else { None })
-                        .or_else(|| pointer_pos.map(|pp| b.screen_to_local(pp, &self.camera, viewport)))
-                });
-                if let Some(raw_l) = raw_target {
-                    let (p1_l, ortho_tag) = if md.p1.is_none() && ortho_active {
-                        let (proj, axis) = apply_ortho_constraint(md.p0, raw_l);
-                        let tag = match axis {
-                            OrthoAxis::Horizontal => " [正交 H]",
-                            OrthoAxis::Vertical => " [正交 V]",
+            if let Some(b) = self.boards.iter().find(|b| {
+                b.id == md.board_id && b.as_cad().is_some_and(|c| c.active_space == md.space_idx)
+            }) {
+                if let Some(cad) = b.as_cad() {
+                    let p0_s = b.local_to_screen(md.p0, &self.camera, viewport);
+                    let raw_target = md.p1.or_else(|| {
+                        self.hover_snap
+                            .and_then(|(sid, p, _)| if sid == b.id { Some(p) } else { None })
+                            .or_else(|| pointer_pos.map(|pp| b.screen_to_local(pp, &self.camera, viewport)))
+                    });
+                    if let Some(raw_l) = raw_target {
+                        let (p1_l, ortho_tag) = if md.p1.is_none() && ortho_active {
+                            let (proj, axis) = apply_ortho_constraint(md.p0, raw_l);
+                            let tag = match axis {
+                                OrthoAxis::Horizontal => " [正交 H]",
+                                OrthoAxis::Vertical => " [正交 V]",
+                            };
+                            (proj, tag)
+                        } else {
+                            (raw_l, "")
                         };
-                        (proj, tag)
-                    } else {
-                        (raw_l, "")
-                    };
-                    let p1_s = b.local_to_screen(p1_l, &self.camera, viewport);
-                    let col = Color32::from_rgb(255, 195, 45);
+                        let p1_s = b.local_to_screen(p1_l, &self.camera, viewport);
+                        let col = Color32::from_rgb(255, 195, 45);
 
-                    // 若处于正交模式且原始光标/捕捉点与垂足不同，绘制柔和的垂足投影辅助线
-                    if !ortho_tag.is_empty() {
-                        let raw_s = b.local_to_screen(raw_l, &self.camera, viewport);
-                        if (raw_s - p1_s).length() > 3.0 {
-                            let guide_col = Color32::from_rgba_unmultiplied(125, 211, 252, 160);
-                            painter.line_segment([p1_s, raw_s], Stroke::new(1.0, guide_col));
-                            painter.circle_stroke(raw_s, 3.0, Stroke::new(1.0, guide_col));
+                        // 若处于正交模式且原始光标/捕捉点与垂足不同，绘制柔和的垂足投影辅助线
+                        if !ortho_tag.is_empty() {
+                            let raw_s = b.local_to_screen(raw_l, &self.camera, viewport);
+                            if (raw_s - p1_s).length() > 3.0 {
+                                let guide_col = Color32::from_rgba_unmultiplied(125, 211, 252, 160);
+                                painter.line_segment([p1_s, raw_s], Stroke::new(1.0, guide_col));
+                                painter.circle_stroke(raw_s, 3.0, Stroke::new(1.0, guide_col));
+                            }
                         }
+
+                        painter.line_segment([p0_s, p1_s], Stroke::new(2.0, col));
+                        painter.circle_filled(p0_s, 3.5, col);
+                        painter.circle_filled(p1_s, 3.5, col);
+
+                        let m = measure_distance(cad.current_space(), md.p0, p1_l);
+                        let hint = if md.p1.is_none() && ortho_tag.is_empty() {
+                            " · 按住 Shift 锁定水平/垂直"
+                        } else {
+                            ""
+                        };
+                        let label = format!(
+                            "距离: {}   (ΔX: {}, ΔY: {}, {:.1}°){}{}",
+                            self.format_length(m.distance, cad.asset.units),
+                            self.format_length(m.dx.abs(), cad.asset.units),
+                            self.format_length(m.dy.abs(), cad.asset.units),
+                            m.angle_deg,
+                            ortho_tag,
+                            hint
+                        );
+                        let mid = Pos2::new(0.5 * (p0_s.x + p1_s.x), 0.5 * (p0_s.y + p1_s.y) - 18.0);
+                        paint_badge(painter, mid, &label);
                     }
-
-                    painter.line_segment([p0_s, p1_s], Stroke::new(2.0, col));
-                    painter.circle_filled(p0_s, 3.5, col);
-                    painter.circle_filled(p1_s, 3.5, col);
-
-                    let m = measure_distance(b.current_space(), md.p0, p1_l);
-                    let hint = if md.p1.is_none() && ortho_tag.is_empty() {
-                        " · 按住 Shift 锁定水平/垂直"
-                    } else {
-                        ""
-                    };
-                    let label = format!(
-                        "距离: {}   (ΔX: {}, ΔY: {}, {:.1}°){}{}",
-                        self.format_length(m.distance, b.asset.units),
-                        self.format_length(m.dx.abs(), b.asset.units),
-                        self.format_length(m.dy.abs(), b.asset.units),
-                        m.angle_deg,
-                        ortho_tag,
-                        hint
-                    );
-                    let mid = Pos2::new(0.5 * (p0_s.x + p1_s.x), 0.5 * (p0_s.y + p1_s.y) - 18.0);
-                    paint_badge(painter, mid, &label);
                 }
             }
         }
 
         // E. 测面积覆盖层（支持描边时 Shift/F8 正交水平与垂直锁定）
         if let Some(ref ma) = self.measure_area {
-            if let Some(b) = self
-                .boards
-                .iter()
-                .find(|b| b.id == ma.board_id && b.active_space == ma.space_idx)
-            {
-                let mut pts_local = ma.points.clone();
-                let mut ortho_tag = "";
-                if !ma.closed {
-                    if let Some(raw_cur) = self
-                        .hover_snap
-                        .and_then(|(sid, p, _)| if sid == b.id { Some(p) } else { None })
-                        .or_else(|| pointer_pos.map(|pp| b.screen_to_local(pp, &self.camera, viewport)))
-                    {
-                        let p_cur = if ortho_active {
-                            if let Some(&prev) = ma.points.last() {
-                                let (proj, axis) = apply_ortho_constraint(prev, raw_cur);
-                                ortho_tag = match axis {
-                                    OrthoAxis::Horizontal => " [正交 H]",
-                                    OrthoAxis::Vertical => " [正交 V]",
-                                };
-                                proj
+            if let Some(b) = self.boards.iter().find(|b| {
+                b.id == ma.board_id && b.as_cad().is_some_and(|c| c.active_space == ma.space_idx)
+            }) {
+                if let Some(cad) = b.as_cad() {
+                    let mut pts_local = ma.points.clone();
+                    let mut ortho_tag = "";
+                    if !ma.closed {
+                        if let Some(raw_cur) = self
+                            .hover_snap
+                            .and_then(|(sid, p, _)| if sid == b.id { Some(p) } else { None })
+                            .or_else(|| pointer_pos.map(|pp| b.screen_to_local(pp, &self.camera, viewport)))
+                        {
+                            let p_cur = if ortho_active {
+                                if let Some(&prev) = ma.points.last() {
+                                    let (proj, axis) = apply_ortho_constraint(prev, raw_cur);
+                                    ortho_tag = match axis {
+                                        OrthoAxis::Horizontal => " [正交 H]",
+                                        OrthoAxis::Vertical => " [正交 V]",
+                                    };
+                                    proj
+                                } else {
+                                    raw_cur
+                                }
                             } else {
                                 raw_cur
+                            };
+                            pts_local.push(p_cur);
+                        }
+                    }
+                    let screen_pts: Vec<Pos2> = pts_local
+                        .iter()
+                        .map(|&p| b.local_to_screen(p, &self.camera, viewport))
+                        .collect();
+
+                    let col = Color32::from_rgb(70, 220, 160);
+                    if screen_pts.len() >= 3 {
+                        let pts_xy: Vec<[f32; 2]> = screen_pts.iter().map(|p| [p.x, p.y]).collect();
+                        let tris = cad_core::triangulate_polygon_2d(&pts_xy);
+                        if !tris.is_empty() {
+                            let fill_col = Color32::from_rgba_unmultiplied(60, 210, 150, 42);
+                            let mut mesh = egui::Mesh::default();
+                            for &p in &screen_pts {
+                                mesh.colored_vertex(p, fill_col);
                             }
+                            for idx in tris {
+                                mesh.indices.push(idx as u32);
+                            }
+                            painter.add(egui::Shape::mesh(mesh));
+                        }
+                        painter.add(egui::Shape::closed_line(
+                            screen_pts.clone(),
+                            Stroke::new(2.0, col),
+                        ));
+                    } else if screen_pts.len() == 2 {
+                        painter.line_segment([screen_pts[0], screen_pts[1]], Stroke::new(2.0, col));
+                    }
+                    for &pt in &screen_pts {
+                        painter.circle_filled(pt, 3.5, col);
+                    }
+
+                    if pts_local.len() >= 2 {
+                        let am = measure_polygon_area(cad.current_space(), &pts_local);
+                        let cx = screen_pts.iter().map(|p| p.x).sum::<f32>() / (screen_pts.len() as f32);
+                        let cy = screen_pts.iter().map(|p| p.y).sum::<f32>() / (screen_pts.len() as f32);
+                        let suffix = if ma.closed {
+                            ""
+                        } else if !ortho_tag.is_empty() {
+                            ortho_tag
                         } else {
-                            raw_cur
+                            " (按住 Shift 正交 · 右键闭合)"
                         };
-                        pts_local.push(p_cur);
+                        let label = format!(
+                            "面积: {}   周长: {}{}",
+                            self.format_area(am.area, cad.asset.units),
+                            self.format_length(am.perimeter, cad.asset.units),
+                            suffix
+                        );
+                        paint_badge(painter, Pos2::new(cx, cy - 16.0), &label);
                     }
-                }
-                let screen_pts: Vec<Pos2> = pts_local
-                    .iter()
-                    .map(|&p| b.local_to_screen(p, &self.camera, viewport))
-                    .collect();
-
-                let col = Color32::from_rgb(70, 220, 160);
-                if screen_pts.len() >= 3 {
-                    let pts_xy: Vec<[f32; 2]> = screen_pts.iter().map(|p| [p.x, p.y]).collect();
-                    let tris = cad_core::triangulate_polygon_2d(&pts_xy);
-                    if !tris.is_empty() {
-                        let fill_col = Color32::from_rgba_unmultiplied(60, 210, 150, 42);
-                        let mut mesh = egui::Mesh::default();
-                        for &p in &screen_pts {
-                            mesh.colored_vertex(p, fill_col);
-                        }
-                        for idx in tris {
-                            mesh.indices.push(idx as u32);
-                        }
-                        painter.add(egui::Shape::mesh(mesh));
-                    }
-                    painter.add(egui::Shape::closed_line(
-                        screen_pts.clone(),
-                        Stroke::new(2.0, col),
-                    ));
-                } else if screen_pts.len() == 2 {
-                    painter.line_segment([screen_pts[0], screen_pts[1]], Stroke::new(2.0, col));
-                }
-                for &pt in &screen_pts {
-                    painter.circle_filled(pt, 3.5, col);
-                }
-
-                if pts_local.len() >= 2 {
-                    let am = measure_polygon_area(b.current_space(), &pts_local);
-                    let cx = screen_pts.iter().map(|p| p.x).sum::<f32>() / (screen_pts.len() as f32);
-                    let cy = screen_pts.iter().map(|p| p.y).sum::<f32>() / (screen_pts.len() as f32);
-                    let suffix = if ma.closed {
-                        ""
-                    } else if !ortho_tag.is_empty() {
-                        ortho_tag
-                    } else {
-                        " (按住 Shift 正交 · 右键闭合)"
-                    };
-                    let label = format!(
-                        "面积: {}   周长: {}{}",
-                        self.format_area(am.area, b.asset.units),
-                        self.format_length(am.perimeter, b.asset.units),
-                        suffix
-                    );
-                    paint_badge(painter, Pos2::new(cx, cy - 16.0), &label);
                 }
             }
         }
@@ -4165,6 +5404,26 @@ impl CadViewerApp {
                 );
             }
         }
+
+        // G. 自由框选多张图纸的 Figma 风格半透明蓝色选框
+        if self.tool == ToolMode::Select {
+            if let (Some(start), Some(cur)) = (self.marquee_drag_start, pointer_pos) {
+                if (cur - start).length() >= 6.0 {
+                    let sel = Rect::from_two_pos(start, cur).intersect(viewport);
+                    painter.rect_filled(
+                        sel,
+                        CornerRadius::same(2),
+                        Color32::from_rgba_unmultiplied(59, 130, 246, if p.dark { 42 } else { 30 }),
+                    );
+                    painter.rect_stroke(
+                        sel,
+                        CornerRadius::same(2),
+                        Stroke::new(1.5, p.accent),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -4202,10 +5461,12 @@ impl eframe::App for CadViewerApp {
         }
         self.draw_canvas(ui);
         self.draw_floating_inspector(&ctx);
+        self.draw_multi_select_bar(&ctx);
         self.draw_zen_floating_bar(&ctx);
         self.draw_export_dialog(&ctx, frame);
         self.draw_diff_dialog(&ctx);
         self.draw_about_dialog(&ctx);
+        self.draw_clear_all_dialog(&ctx);
         self.process_pending_clipboard(frame);
     }
 }
@@ -4292,6 +5553,73 @@ fn open_external_url(url: &str) {
     }
 }
 
+/// 纯矢量绘制极简双叠方框复制图标（零字体依赖，高 DPI 锐利）
+fn paint_copy_icon(painter: &egui::Painter, center: Pos2, stroke_col: Color32, fill_bg: Color32) {
+    let back = Rect::from_min_size(center + Vec2::new(-1.5, -5.0), Vec2::new(6.2, 7.2));
+    let front = Rect::from_min_size(center + Vec2::new(-4.5, -2.0), Vec2::new(6.2, 7.2));
+    let stroke = Stroke::new(1.15, stroke_col);
+    painter.rect_stroke(back, CornerRadius::same(1), stroke, StrokeKind::Inside);
+    painter.rect_filled(front, CornerRadius::same(1), fill_bg);
+    painter.rect_stroke(front, CornerRadius::same(1), stroke, StrokeKind::Inside);
+}
+
+fn paint_mini_tip(painter: &egui::Painter, center: Pos2, text: &str) {
+    let galley = painter.layout_no_wrap(
+        text.to_string(),
+        FontId::proportional(11.0),
+        Color32::from_rgb(248, 250, 255),
+    );
+    let bg_rect = Rect::from_center_size(center, galley.size() + Vec2::new(12.0, 6.0));
+    painter.rect_filled(
+        bg_rect,
+        CornerRadius::same(5),
+        Color32::from_rgba_unmultiplied(15, 23, 42, 230),
+    );
+    painter.galley(bg_rect.min + Vec2::new(6.0, 3.0), galley, Color32::WHITE);
+}
+
+/// 将选中的画板名称按画布自然阅读顺序排序：自上而下按行归簇，每行内自左向右
+fn sort_board_names_reading_order(mut items: Vec<([f64; 2], f64, String)>) -> Vec<String> {
+    if items.len() <= 1 {
+        return items.into_iter().map(|(_, _, n)| n).collect();
+    }
+    let avg_h = items.iter().map(|(_, h, _)| *h).sum::<f64>() / (items.len() as f64);
+    let row_tol = (avg_h * 0.45).max(30.0);
+
+    // 画布坐标 Y 向上为正，先按 Y 降序排（上方的画板排前面）
+    items.sort_by(|a, b| {
+        b.0[1]
+            .partial_cmp(&a.0[1])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0[0].partial_cmp(&b.0[0]).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    let mut rows: Vec<(f64, Vec<([f64; 2], String)>)> = Vec::new();
+    for (pos, _h, name) in items {
+        if let Some((row_y, row_items)) = rows.last_mut() {
+            if (*row_y - pos[1]).abs() <= row_tol {
+                row_items.push((pos, name));
+                continue;
+            }
+        }
+        rows.push((pos[1], vec![(pos, name)]));
+    }
+
+    let mut out = Vec::new();
+    for (_, mut row_items) in rows {
+        row_items.sort_by(|a, b| {
+            a.0[0]
+                .partial_cmp(&b.0[0])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        for (_, name) in row_items {
+            out.push(name);
+        }
+    }
+    out
+}
+
 fn paint_badge(painter: &egui::Painter, center: Pos2, text: &str) {
     let galley = painter.layout_no_wrap(
         text.to_string(),
@@ -4330,19 +5658,74 @@ fn apply_ortho_constraint(origin: [f32; 2], target: [f32; 2]) -> ([f32; 2], Orth
     }
 }
 
+/// 自然排序比较（支持文件名中的数字按数值大小比较，如 "2_a.dxf" < "10_a.dxf"，不区分英文字母大小写）
+fn natural_str_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.chars().peekable();
+    let mut bi = b.chars().peekable();
+    loop {
+        match (ai.peek().copied(), bi.peek().copied()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(ac), Some(bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
+                let mut a_num = String::new();
+                while let Some(&c) = ai.peek() {
+                    if c.is_ascii_digit() {
+                        a_num.push(c);
+                        ai.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut b_num = String::new();
+                while let Some(&c) = bi.peek() {
+                    if c.is_ascii_digit() {
+                        b_num.push(c);
+                        bi.next();
+                    } else {
+                        break;
+                    }
+                }
+                let a_trim = a_num.trim_start_matches('0');
+                let b_trim = b_num.trim_start_matches('0');
+                let ord = a_trim
+                    .len()
+                    .cmp(&b_trim.len())
+                    .then_with(|| a_trim.cmp(b_trim))
+                    .then_with(|| a_num.len().cmp(&b_num.len()));
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(ac), Some(bc)) => {
+                ai.next();
+                bi.next();
+                let ord = ac.to_ascii_lowercase().cmp(&bc.to_ascii_lowercase());
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+fn natural_path_cmp(a: &Path, b: &Path) -> std::cmp::Ordering {
+    let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    natural_str_cmp(an, bn).then_with(|| a.cmp(b))
+}
+
 fn collect_supported_files(path: &Path, out: &mut Vec<PathBuf>) {
     if path.is_dir() {
         if let Ok(entries) = std::fs::read_dir(path) {
             let mut sub: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-            sub.sort();
+            sub.sort_by(|a, b| natural_path_cmp(a, b));
             for p in sub {
                 collect_supported_files(&p, out);
             }
         }
-    } else if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-        if ext.eq_ignore_ascii_case("dwg") || ext.eq_ignore_ascii_case("dxf") {
-            out.push(path.to_path_buf());
-        }
+    } else if is_supported_board_file(path) {
+        out.push(path.to_path_buf());
     }
 }
 
@@ -4361,5 +5744,47 @@ mod tests {
         let (pt_v, ax_v) = apply_ortho_constraint([10.0, 20.0], [14.2, -50.25]);
         assert_eq!(ax_v, OrthoAxis::Vertical);
         assert_eq!(pt_v, [10.0, -50.25]);
+    }
+
+    #[test]
+    fn test_sort_board_names_reading_order() {
+        // 模拟两行略微高低错落的画板（Y 向上为正）
+        let items = vec![
+            ([300.0, 0.0], 200.0, "row2_right.dxf".to_string()),
+            ([20.0, 500.0], 200.0, "row1_left.dxf".to_string()),
+            ([310.0, 480.0], 200.0, "row1_right.dxf".to_string()),
+            ([10.0, 20.0], 200.0, "row2_left.dxf".to_string()),
+        ];
+        assert_eq!(
+            sort_board_names_reading_order(items),
+            vec![
+                "row1_left.dxf",
+                "row1_right.dxf",
+                "row2_left.dxf",
+                "row2_right.dxf"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_natural_str_cmp_ordering() {
+        let mut names = vec![
+            "10_TEJ.dxf",
+            "2_TEB.dxf",
+            "01_TEB.dxf",
+            "14_TEJ.dxf",
+            "09_TEJ.dxf",
+        ];
+        names.sort_by(|a, b| natural_str_cmp(a, b));
+        assert_eq!(
+            names,
+            vec![
+                "01_TEB.dxf",
+                "2_TEB.dxf",
+                "09_TEJ.dxf",
+                "10_TEJ.dxf",
+                "14_TEJ.dxf"
+            ]
+        );
     }
 }

@@ -2,6 +2,7 @@
 
 mod app;
 mod canvas;
+mod media;
 mod shell_ext;
 mod single_instance;
 mod theme;

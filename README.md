@@ -13,10 +13,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/alaonx/ZenCAD/releases"><img src="https://img.shields.io/badge/version-v0.1.0-2563eb?style=flat-square" alt="Version" height="20" /></a>&nbsp;
+  <a href="https://github.com/alaonx/ZenCAD/releases"><img src="https://img.shields.io/badge/version-v0.2.0-2563eb?style=flat-square" alt="Version" height="20" /></a>&nbsp;
   <a href="https://github.com/alaonx/ZenCAD/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-10b981?style=flat-square" alt="License" height="20" /></a>&nbsp;
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS-475569?style=flat-square" alt="Platform" height="20" />&nbsp;
-  <img src="https://img.shields.io/badge/size-~10%20MB-0f172a?style=flat-square" alt="Size" height="20" />
+  <img src="https://img.shields.io/badge/size-~12%20MB-0f172a?style=flat-square" alt="Size" height="20" />
 </p>
 
 ## 界面预览
@@ -35,7 +35,7 @@
 
 | 维度 | ZenCAD 设计特点 |
 | :--- | :--- |
-| **极致体积** | Windows 单文件 `zencad.exe` **约 10 MB 左右**，无 Electron / 无 WebView 内核 |
+| **极致体积** | Windows 单文件 `zencad.exe` **约 12 MB 左右**，无 Electron / 无 WebView / 无外置 PDFium |
 | **零依赖即开即用** | Windows 启用静态 CRT（`+crt-static`），**0 外部 VC++ DLL 依赖**，拷贝即运行 |
 | **隐私安全** | **完全本地离线**，图纸数据绝不上传（仅手动点击「检查更新」时向 GitHub 查询新版） |
 | **资源占用** | 事件驱动按需重绘，静态看图 **0% CPU / 0% GPU**；解析后立即释放原始 AST |
@@ -45,10 +45,11 @@
 
 ## 核心功能
 
-- **无限画布多图并排（Artboard Canvas）**
-  - 支持直接拖入单张、多张 `.dwg` / `.dxf` 图纸，或拖入整个文件夹自动平铺；
-  - 自由拖拽画板顶标签调整位置，双击标题栏一键居中聚焦；
-  - 支持将多图布局、视角与图层显隐保存为 `.zencad` 工作台快照，下次一键恢复；
+- **无限画布多图混排（Artboard Canvas）**
+  - 支持直接拖入 `.dwg` / `.dxf` 矢量图纸、**系统原生 PDF**（Windows `Windows.Data.Pdf` / macOS `CoreGraphics`，零外部 DLL、支持多页按需翻页）与常见图片（`PNG / JPG / JPEG / WebP / BMP`），或拖入整个文件夹按自然顺序一键混排进同一画布；
+  - 批拖与追加画板自动按**进入顺序**做自适应货架紧凑排版（16:10 黄金比例、同行顶栏齐平），框选多图点击「平铺」仅原地重排所选图纸；
+  - 支持左键自由框选多张图纸，底部浮出批量操作栏（一键按画布阅读顺序换行复制全部图纸名称 / 批量关闭），画板顶栏支持一键复制单图完整名称，左侧栏支持带二次确认的一键清空全部画布；
+  - 支持将多图布局、视角、PDF 页码与图层显隐保存为 `.zencad` 工作台快照，下次一键恢复；
   - 按 `Tab` / `F11` 一键切换**极简模式（Zen Mode）**，隐藏全部边栏沉浸看图。
 - **高效看图与图层控制**
   - **单击左侧图层行**直接在画布以高对比暖琥珀色加粗高亮该图层全部线段，**双击孤立**仅看此层；
@@ -78,6 +79,8 @@
 | `Ctrl+F`（macOS: `Cmd+F`） | 跨全部画布图纸文字搜索与定位 |
 | `Ctrl+C` / `Ctrl+Shift+C` | 智能复制图元文字或当前视野 / 框选高清截图到剪贴板 |
 | `中键` / `右键` / `Space + 左键` | 平移无限画布（鼠标滚轮以光标为中心缩放） |
+| `左键拖拽画布` | 自由框选多张图纸（一键复制全部图纸名称或批量关闭） |
+| `PageUp` / `PageDown` | 多页 PDF 画板快速切换上下页 |
 | `单击` / `双击` 图层行 | 在画布高亮选中图层 / 孤立仅显示该图层 |
 | `Esc` | 取消测量、清除高亮选中或关闭弹窗（再次按退出极简模式） |
 
