@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/alaonx/ZenCAD/releases"><img src="https://img.shields.io/badge/version-v0.2.0-2563eb?style=flat-square" alt="Version" height="20" /></a>&nbsp;
+  <a href="https://github.com/alaonx/ZenCAD/releases"><img src="https://img.shields.io/badge/version-v0.2.1-2563eb?style=flat-square" alt="Version" height="20" /></a>&nbsp;
   <a href="https://github.com/alaonx/ZenCAD/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-10b981?style=flat-square" alt="License" height="20" /></a>&nbsp;
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS-475569?style=flat-square" alt="Platform" height="20" />&nbsp;
   <img src="https://img.shields.io/badge/size-~12%20MB-0f172a?style=flat-square" alt="Size" height="20" />
@@ -52,7 +52,7 @@
 ### 1. 多格式无限画布与自然顺序自动排版
 - **图片 + 系统原生 PDF 混合画板**：直接拖入 `.dwg` / `.dxf`、`.pdf` 及常见图片（`PNG / JPG / JPEG / WebP / BMP`），或拖入整个文件夹自动一并加载混排进同一张无限画布；
 - **系统原生多页 PDF 引擎**：Windows 原生调用 `Windows.Data.Pdf`、macOS 原生调用 `CoreGraphics`（零外置 DLL）；多页 PDF 支持按需懒渲染（最多缓存 6 页防爆显存）、左侧「PDF 页面」导航栏与 `PageUp / PageDown` 快捷翻页；
-- **入场保序 + 自适应货架排版**：多线程并发解析严格保持进入顺序，单批拖入按文件名自然排序；空画布加载与追加批次自动按 16:10 黄金比例紧凑排版且同行顶栏齐平，框选多图点击「平铺」仅原地重排所选图纸；
+- **横向连排 + 上下分组按列对齐**：多线程并发解析严格保持进入/自然顺序；首次拖入默认横向连续一字排开，单张追加自动接在最右侧且顶栏齐平；再次拖入一批多图自动在正下方新起一行，数量相同时自动按列槽居中对齐（方便旧版/新版或工程图/展开图上下 1 对 1 对照）；点击顶栏「平铺」可一键收拢为紧凑多行网格；
 - **工作台快照（`.zencad`）**：一键保存与恢复全部画板位置、缩放视角、PDF 当前页码及 CAD 图层显隐状态。
 
 ### 2. 多图审图效率工具

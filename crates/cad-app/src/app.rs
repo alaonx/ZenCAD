@@ -19,8 +19,9 @@ use eframe::egui_wgpu;
 use eframe::wgpu;
 
 use crate::canvas::{
-    arrange_boards_grid, arrange_new_batch_beside, arrange_subset_in_place, fit_camera_to_all,
-    fit_camera_to_board, next_board_placement, BoardContent, CanvasCamera, DrawingBoard,
+    arrange_boards_grid, arrange_boards_row, arrange_new_batch_below, arrange_subset_in_place,
+    fit_camera_to_all, fit_camera_to_board, next_board_placement, BoardContent, CanvasCamera,
+    DrawingBoard,
 };
 use crate::media::{
     is_cad_extension, is_image_extension, is_pdf_extension, is_supported_board_file,
@@ -37,7 +38,7 @@ use crate::workspace_io::{AppSettings, BoardSnapshot, WorkspaceSnapshot};
 
 const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const APP_LICENSE: &str = "Apache-2.0";
-const APP_TAGLINE: &str = "体积最小，最轻量，即开即用的 CAD 看图工具";
+const APP_TAGLINE: &str = "极致轻量、秒开即用的 CAD 无限画布看图器";
 const APP_PRIVACY_NOTE: &str = "完全本地离线 · 图纸数据不上传";
 const GITHUB_REPO_URL: &str = "https://github.com/alaonx/ZenCAD";
 const GITHUB_ISSUES_URL: &str = "https://github.com/alaonx/ZenCAD/issues";
@@ -813,19 +814,21 @@ impl CadViewerApp {
             }
         }
 
-        // 等本批异步加载全部结束后，自动按进入顺序做自适应紧凑排版并适配视野
+        // 等本批异步加载全部结束后：
+        // - 空画布加载：按进入/自然顺序横向连续排成一行（顶部齐平）并适配视野；
+        // - 已有画布追加多张（>=2）：在正下方新起一行横向连续排布（若数量与上方一致则按列槽居中对齐）并适配视野；
+        // - 已有画布追加单张（==1）：保留在当前最右侧且顶部齐平。
         if self.loading_count == 0 && !self.pending_batch_ids.is_empty() {
             let batch_ids = std::mem::take(&mut self.pending_batch_ids);
             let from_empty = self.pending_batch_from_empty;
             self.pending_batch_from_empty = false;
 
             if from_empty {
-                if self.boards.len() > 1 {
-                    arrange_boards_grid(&mut self.boards);
-                }
+                arrange_boards_row(&mut self.boards);
                 self.needs_initial_fit = true;
             } else if batch_ids.len() > 1 {
-                arrange_new_batch_beside(&mut self.boards, &batch_ids);
+                arrange_new_batch_below(&mut self.boards, &batch_ids);
+                self.needs_initial_fit = true;
             }
         } else if added_any && was_empty {
             self.needs_initial_fit = true;
@@ -1472,7 +1475,7 @@ impl CadViewerApp {
                         fit_camera_to_all(&mut self.camera, &self.boards, self.last_canvas_rect);
                     }
                     if toolbar_btn(ui, &p, "平铺", self.boards.len() > 1)
-                        .on_hover_text("按进入顺序自动紧凑排版（框选多张图纸时仅原地重排选中图纸）")
+                        .on_hover_text("将画板收拢为紧凑多行网格（框选多图时仅原地重排选中图纸）")
                         .clicked()
                     {
                         if self.selected_boards.len() >= 2 {
