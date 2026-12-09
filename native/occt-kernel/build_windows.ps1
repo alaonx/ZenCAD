@@ -1,5 +1,6 @@
 ﻿# ZenCAD 极度裁剪版 OpenCASCADE 独立工业内核一键构建脚本（Windows x64 / 静态 CRT 零外部依赖）
 $ErrorActionPreference = "Stop"
+$PSNativeCommandUseErrorActionPreference = $false
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ThirdPartyDir = Join-Path $ScriptDir "third_party"
@@ -20,7 +21,7 @@ if (-not (Test-Path $ninjaExe)) { $ninjaExe = "ninja" }
 if (-not (Test-Path (Join-Path $OcctDir "CMakeLists.txt"))) {
     New-Item -ItemType Directory -Force -Path $ThirdPartyDir | Out-Null
     Write-Host "[ZenCAD] 正在浅克隆 OpenCASCADE V7_8_1 源码..."
-    & git clone --depth 1 --branch V7_8_1 https://github.com/Open-Cascade-SAS/OCCT.git $OcctDir
+    & git clone --quiet --depth 1 --branch V7_8_1 https://github.com/Open-Cascade-SAS/OCCT.git $OcctDir
     if ($LASTEXITCODE -ne 0) { throw "克隆 OCCT V7_8_1 失败" }
 }
 
@@ -37,6 +38,7 @@ $cmdScript = @"
 call "$vcvars" >nul
 echo [ZenCAD] Step 1/3: 配置极度裁剪静态 OCCT (静态 CRT /MT + MinSizeRel)...
 "$cmakeExe" -G Ninja -S "$OcctDir" -B "$OcctBuildDir" ^
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 ^
   -DCMAKE_MAKE_PROGRAM="$ninjaExe" ^
   -DCMAKE_BUILD_TYPE=MinSizeRel ^
   -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded ^
@@ -75,6 +77,7 @@ if errorlevel 1 exit /b %errorlevel%
 
 echo [ZenCAD] Step 3/3: 链接产出单一零依赖 zencad_occt.dll...
 "$cmakeExe" -G Ninja -S "$ScriptDir" -B "$BridgeBuildDir" ^
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 ^
   -DCMAKE_MAKE_PROGRAM="$ninjaExe" ^
   -DCMAKE_BUILD_TYPE=MinSizeRel ^
   -DOCCT_INCLUDE_DIR="$OcctBuildDir\inc" ^

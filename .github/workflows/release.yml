@@ -1,76 +1,188 @@
-name: Release ZenCAD
+name: Release Build (Windows & macOS)
 
 on:
   push:
     tags:
-      - 'v*'
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. v1.0.1)"
+        required: false
+        default: "v1.0.1"
 
 permissions:
   contents: write
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   build-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
 
-      - name: Build ZenCAD Release (Static CRT)
-        run: cargo build --release -p zencad-app
-
-      - name: Package Lite Portable ZIP
+      - name: Determine version
+        id: ver
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
-          New-Item -ItemType Directory -Force -Path dist/lite | Out-Null
-          Copy-Item target/release/zencad.exe dist/lite/
-          Copy-Item LICENSE dist/lite/
-          Compress-Archive -Path dist/lite/* -DestinationPath "dist/zencad-$tag-windows-x64-lite.zip" -Force
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.version }}" }
+          $clean = $tag.TrimStart("v")
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "clean=$clean" >> $env:GITHUB_OUTPUT
 
-      - uses: actions/upload-artifact@v4
+      - name: Install Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
         with:
-          name: windows-artifacts
-          path: dist/*.zip
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows release binary
+        run: cargo build --release --target x86_64-pc-windows-msvc -p zencad-app
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/portable | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/zencad.exe dist/portable/
+          Copy-Item LICENSE, README.md dist/portable/
+          Compress-Archive -Path dist/portable/* -DestinationPath "dist/zencad-${{ steps.ver.outputs.tag }}-windows-x64-portable.zip" -Force
+
+      - name: Build Windows Setup Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          iscc /DAppVersion=${{ steps.ver.outputs.clean }} packaging/windows/installer.iss
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: |
+            dist/*.zip
+            dist/*.exe
 
   build-macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Determine version
+        id: ver
+        run: |
+          TAG="${{ github.ref_type == 'tag' && github.ref_name || inputs.version }}"
+          CLEAN="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "clean=$CLEAN" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust stable (Universal macOS targets)
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
 
-      - name: Build Universal macOS Binary
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Apple Silicon & Intel binaries
         run: |
-          cargo build --release -p zencad-app --target aarch64-apple-darwin
-          cargo build --release -p zencad-app --target x86_64-apple-darwin
-          mkdir -p dist/ZenCAD.app/Contents/MacOS dist/ZenCAD.app/Contents/Resources
+          cargo build --release --target aarch64-apple-darwin -p zencad-app
+          cargo build --release --target x86_64-apple-darwin -p zencad-app
+
+      - name: Assemble Universal .app & .dmg
+        run: |
+          mkdir -p dist/dmg_root
+          APP_DIR="dist/dmg_root/ZenCAD.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+
           lipo -create \
             target/aarch64-apple-darwin/release/zencad \
             target/x86_64-apple-darwin/release/zencad \
-            -output dist/ZenCAD.app/Contents/MacOS/zencad
-          cp packaging/macos/Info.plist dist/ZenCAD.app/Contents/Info.plist
-          hdiutil create -volname "ZenCAD" -srcfolder dist/ZenCAD.app -ov -format UDZO \
-            "dist/zencad-${{ github.ref_name }}-macos-universal-lite.dmg"
+            -output "$APP_DIR/Contents/MacOS/zencad"
+          chmod +x "$APP_DIR/Contents/MacOS/zencad"
 
-      - uses: actions/upload-artifact@v4
+          # 生成 macOS 高清多分辨率 AppIcon.icns
+          ICONSET="dist/AppIcon.iconset"
+          mkdir -p "$ICONSET"
+          for sz in 16 32 64 128 256 512; do
+            sips -z $sz $sz assets/app_icon_512.png --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+          done
+          cp "$ICONSET/icon_32x32.png"   "$ICONSET/icon_16x16@2x.png"
+          cp "$ICONSET/icon_64x64.png"   "$ICONSET/icon_32x32@2x.png"
+          cp "$ICONSET/icon_256x256.png" "$ICONSET/icon_128x128@2x.png"
+          cp "$ICONSET/icon_512x512.png" "$ICONSET/icon_256x256@2x.png"
+          cp assets/app_icon_512.png     "$ICONSET/icon_512x512@2x.png"
+          iconutil -c icns "$ICONSET" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+
+          sed -E "s/<string>[0-9]+\.[0-9]+\.[0-9]+<\/string>/<string>${{ steps.ver.outputs.clean }}<\/string>/g" packaging/macos/Info.plist > "$APP_DIR/Contents/Info.plist"
+          ln -s /Applications dist/dmg_root/Applications
+
+          hdiutil create \
+            -volname "ZenCAD" \
+            -srcfolder dist/dmg_root \
+            -ov -format UDZO \
+            "dist/zencad-${{ steps.ver.outputs.tag }}-macos-universal.dmg"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
         with:
-          name: macos-artifacts
+          name: macos-dist
           path: dist/*.dmg
 
   publish-release:
+    if: github.ref_type == 'tag'
     needs: [build-windows, build-macos]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        run: |
+          TAG="${{ github.ref_name }}"
+          if [ -f CHANGELOG.md ]; then
+            awk -v prefix="## ${TAG}" '
+              {
+                sub(/\r$/, "")
+                if ($0 == prefix || index($0, prefix " ") == 1) {
+                  found = 1
+                  next
+                }
+                if (found && index($0, "## ") == 1) {
+                  exit
+                }
+                if (found) {
+                  print
+                }
+              }
+            ' CHANGELOG.md | sed -e '/./,$!d' > release_notes.md
+          fi
+          if [ -s release_notes.md ]; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
         with:
-          path: artifacts
-      - name: Create GitHub Release
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release (from CHANGELOG.md)
+        if: steps.notes.outputs.has_notes == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            artifacts/windows-artifacts/*
-            artifacts/macos-artifacts/*
+          name: "ZenCAD ${{ github.ref_name }}"
+          body_path: release_notes.md
+          generate_release_notes: false
+          files: release-assets/*
+
+      - name: Create GitHub Release (auto-generated fallback)
+        if: steps.notes.outputs.has_notes != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "ZenCAD ${{ github.ref_name }}"
           generate_release_notes: true
+          files: release-assets/*

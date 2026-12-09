@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v1.0.0-2563eb?style=flat-square" alt="Version" height="20" />&nbsp;
+  <img src="https://img.shields.io/badge/version-v1.0.1-2563eb?style=flat-square" alt="Version" height="20" />&nbsp;
   <img src="https://img.shields.io/badge/license-Apache--2.0-10b981?style=flat-square" alt="License" height="20" />&nbsp;
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS-475569?style=flat-square" alt="Platform" height="20" />&nbsp;
   <img src="https://img.shields.io/badge/Windows%20x64-14.77%20MB-0f172a?style=flat-square" alt="Binary Size" height="20" />
@@ -89,6 +89,8 @@ cargo build --release -p zencad-app
 zencad --mode 2d --light          # 以 2D 绘图模式 + 浅色主题启动
 zencad --mode 3d --dark           # 以 3D 建模模式 + 深色主题启动
 zencad project.zencad             # 直接打开 .zencad / .dwg / .dxf / .step / .stl 等文件
+zencad --register-context-menu    # （Windows）注册资源管理器右键菜单与打开方式（HKCU 免管理员）
+zencad --unregister-context-menu  # （Windows）卸载资源管理器右键菜单与打开方式
 ```
 
 ## 开源协议

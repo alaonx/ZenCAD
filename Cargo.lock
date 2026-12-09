@@ -3450,7 +3450,7 @@ dependencies = [
 
 [[package]]
 name = "zencad-2d"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ab_glyph",
  "acadrust",
@@ -3464,7 +3464,7 @@ dependencies = [
 
 [[package]]
 name = "zencad-3d"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bytemuck",
  "earcutr",
@@ -3480,7 +3480,7 @@ dependencies = [
 
 [[package]]
 name = "zencad-app"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "eframe",
  "glam",
@@ -3495,7 +3495,7 @@ dependencies = [
 
 [[package]]
 name = "zencad-render"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ab_glyph",
  "bytemuck",

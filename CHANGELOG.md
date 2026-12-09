@@ -2,6 +2,17 @@
 
 All notable changes to **ZenCAD** will be documented in this file.
 
+## v1.0.1
+
+### System Integration & Packaging
+- **Windows 系统深度集成（HKCU 免管理员）**：新增 `--register-context-menu` 与 `--unregister-context-menu` 原生注册表命令，完整注册 `.zencad` / `.dwg` / `.dxf` / `.step` / `.stp` / `.igs` / `.iges` / `.stl` / `.obj` / `.3mf` / `.glb` / `.gltf` / `.ply` 共 13 种工业格式的右键菜单（「用 ZenCAD 打开」+ 应用图标）、`OpenWithProgids` 与「打开方式」列表。
+- **Windows 10/11 原生深浅色标题栏同步**：切换深色 / 浅色高定主题时自动通过 DWM 同步系统窗口标题栏配色，视觉浑然一体。
+- **单实例合并打开与窗口唤醒**：新增本地 IPC 单实例守护，从资源管理器右键或双击打开工程、2D 图纸与 3D 模型时自动合并至已运行的 ZenCAD 主窗口并即时前置聚焦。
+- **Windows 安装包与 macOS 通用镜像升级**：发布流程同步提供 Windows x64 Inno Setup 安装包（支持桌面快捷方式、右键菜单、`.zencad` 默认关联与完整卸载清理）及便携 ZIP，并优化 macOS Universal `.dmg` 多分辨率图标与 `/Applications` 拖拽安装体验。
+
+### UI & Experience
+- **「关于与快捷键」弹窗全新升级**：采用居中阴影模态卡片设计，内置「关于 / 快捷键」双标签胶囊切换（完整中英双语）、高清应用图标、仓库地址一键复制、GitHub Issues 快速反馈、5 态纯手动检查更新（零后台联网）、3D 内核状态提示及 2D / 3D / 系统分组立体键帽快捷键速查。
+
 ## v1.0.0
 
 ### Highlights

@@ -1,7 +1,7 @@
 //! ZenCAD 高定双主题色板与极简 UI 组件（严格遵守 egui 0.35 规范，无 U+25BE 缺字符）。
 
 use eframe::egui::{
-    self, Color32, CornerRadius, Margin, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
+    self, Color32, CornerRadius, FontId, Margin, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -106,6 +106,13 @@ pub fn apply_zencad_theme(ctx: &egui::Context, dark: bool) {
     visuals.window_corner_radius = CornerRadius::same(10);
     visuals.menu_corner_radius = CornerRadius::same(8);
     visuals.window_stroke = Stroke::new(1.0, p.border_strong);
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 110 } else { 26 }),
+    };
+    visuals.window_shadow = visuals.popup_shadow;
     visuals.selection.bg_fill = p.accent_soft;
     visuals.selection.stroke = Stroke::new(1.0, p.accent);
 
@@ -343,4 +350,95 @@ pub fn kv_row(ui: &mut egui::Ui, p: &ThemePalette, label: &str, value: &str) {
             ui.label(egui::RichText::new(value).size(11.5).strong().color(p.text_primary));
         });
     });
+}
+
+/// 分段胶囊槽内的子选项按钮（用于关于/快捷键双标签切换）
+pub fn segment_tab(ui: &mut egui::Ui, p: &ThemePalette, active: bool, text: &str) -> egui::Response {
+    let (fill, stroke, fg) = if active {
+        (
+            p.surface_elevated,
+            Stroke::new(1.0, if p.dark { p.accent_border } else { p.border_strong }),
+            p.accent_text,
+        )
+    } else {
+        (Color32::TRANSPARENT, Stroke::NONE, p.text_secondary)
+    };
+    let btn = egui::Button::new(egui::RichText::new(text).size(12.5).color(fg))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(5))
+        .min_size(Vec2::new(0.0, 23.0));
+    ui.add(btn)
+}
+
+/// 极简小图标按钮（固定 20×20，用于弹窗右上角关闭）
+pub fn mini_icon_btn(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    glyph: &str,
+    danger_hover: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    let hovered = resp.hovered();
+    if hovered {
+        let bg = if danger_hover {
+            Color32::from_rgba_unmultiplied(239, 68, 68, if p.dark { 52 } else { 32 })
+        } else {
+            p.surface_hover
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+    }
+    let fg = if hovered && danger_hover {
+        p.danger
+    } else if hovered {
+        p.text_primary
+    } else {
+        p.text_muted
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(12.5),
+        fg,
+    );
+    resp.on_hover_text(tooltip)
+}
+
+/// 轻量胶囊徽章（用于版本号与开源协议标识）
+pub fn paint_pill(
+    ui: &mut egui::Ui,
+    fill: Color32,
+    border: Option<Color32>,
+    fg: Color32,
+    text: &str,
+) {
+    let mut frame = egui::Frame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(7, 2));
+    if let Some(b) = border {
+        frame = frame.stroke(Stroke::new(1.0, b));
+    }
+    frame.show(ui, |ui| {
+        ui.label(egui::RichText::new(text).size(11.0).strong().color(fg));
+    });
+}
+
+/// 立体键帽（用于快捷键速查面板）
+pub fn paint_keycap(ui: &mut egui::Ui, p: &ThemePalette, text: &str) {
+    egui::Frame::new()
+        .fill(p.surface_elevated)
+        .stroke(Stroke::new(1.0, p.border_strong))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(text)
+                    .size(11.0)
+                    .monospace()
+                    .color(p.text_primary),
+            );
+        });
 }
