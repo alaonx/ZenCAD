@@ -1,9 +1,10 @@
-/target
-/dist
+/target/
+/dist/
+/native/occt-kernel/build/
+/native/occt-kernel/build_occt/
+/native/occt-kernel/third_party/
 **/*.rs.bk
 *.pdb
+*.log
 .DS_Store
 Thumbs.db
-.vscode/
-.idea/
-*.log

@@ -1,0 +1,20 @@
+[package]
+name = "zencad-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zencad-3d = { path = "../zencad-3d" }
+ab_glyph = "0.2"
+glam = "0.30"
+bytemuck = { version = "1.25", features = ["derive"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "29.0", default-features = false, features = ["std", "wgsl", "dx12"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "29.0", default-features = false, features = ["std", "wgsl", "metal"] }
+
+[target.'cfg(all(not(target_os = "windows"), not(target_os = "macos")))'.dependencies]
+wgpu = { version = "29.0", default-features = false, features = ["std", "wgsl", "vulkan"] }

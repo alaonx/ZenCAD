@@ -1,0 +1,213 @@
+//! 3D 视口右上角交互式 3D ViewCube + 左下角世界 XYZ 坐标系指示器。
+
+use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use glam::Vec3;
+use zencad_render::{OrbitCamera, ViewPreset};
+
+use crate::theme::ThemePalette;
+
+pub fn draw_viewcube(
+    ui: &mut egui::Ui,
+    viewport_rect: Rect,
+    camera: &mut OrbitCamera,
+    p: &ThemePalette,
+    en: bool,
+) -> Option<ViewPreset> {
+    let cube_box = Rect::from_min_size(
+        Pos2::new(viewport_rect.max.x - 104.0, viewport_rect.min.y + 12.0),
+        Vec2::new(92.0, 92.0),
+    );
+    let resp = ui.interact(
+        cube_box,
+        ui.id().with("zencad_viewcube"),
+        Sense::click_and_drag(),
+    );
+
+    if resp.dragged() {
+        let d = resp.drag_delta();
+        camera.orbit(glam::Vec2::new(d.x, d.y));
+    }
+
+    let painter = ui.painter_at(viewport_rect);
+    let center = cube_box.center();
+    let radius = 31.0_f32;
+
+    painter.circle_filled(
+        center,
+        43.0,
+        if p.dark {
+            Color32::from_rgba_unmultiplied(18, 22, 30, 180)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 200)
+        },
+    );
+    painter.circle_stroke(center, 43.0, Stroke::new(1.0, p.border_strong));
+
+    let right = camera.right();
+    let up = camera.up();
+    let forward = camera.forward();
+    let project = |v: Vec3| -> (Pos2, f32) {
+        (
+            Pos2::new(center.x + v.dot(right) * radius, center.y - v.dot(up) * radius),
+            v.dot(forward),
+        )
+    };
+
+    struct CubeFace {
+        preset: ViewPreset,
+        zh: &'static str,
+        en: &'static str,
+        normal: Vec3,
+        corners: [Vec3; 4],
+    }
+
+    let faces = [
+        CubeFace {
+            preset: ViewPreset::Top, zh: "顶", en: "T", normal: Vec3::Z,
+            corners: [Vec3::new(-1.0, -1.0, 1.0), Vec3::new(1.0, -1.0, 1.0), Vec3::new(1.0, 1.0, 1.0), Vec3::new(-1.0, 1.0, 1.0)],
+        },
+        CubeFace {
+            preset: ViewPreset::Bottom, zh: "底", en: "B", normal: Vec3::NEG_Z,
+            corners: [Vec3::new(-1.0, 1.0, -1.0), Vec3::new(1.0, 1.0, -1.0), Vec3::new(1.0, -1.0, -1.0), Vec3::new(-1.0, -1.0, -1.0)],
+        },
+        CubeFace {
+            preset: ViewPreset::Front, zh: "前", en: "F", normal: Vec3::NEG_Y,
+            corners: [Vec3::new(-1.0, -1.0, -1.0), Vec3::new(1.0, -1.0, -1.0), Vec3::new(1.0, -1.0, 1.0), Vec3::new(-1.0, -1.0, 1.0)],
+        },
+        CubeFace {
+            preset: ViewPreset::Back, zh: "后", en: "Bk", normal: Vec3::Y,
+            corners: [Vec3::new(1.0, 1.0, -1.0), Vec3::new(-1.0, 1.0, -1.0), Vec3::new(-1.0, 1.0, 1.0), Vec3::new(1.0, 1.0, 1.0)],
+        },
+        CubeFace {
+            preset: ViewPreset::Right, zh: "右", en: "R", normal: Vec3::X,
+            corners: [Vec3::new(1.0, -1.0, -1.0), Vec3::new(1.0, 1.0, -1.0), Vec3::new(1.0, 1.0, 1.0), Vec3::new(1.0, -1.0, 1.0)],
+        },
+        CubeFace {
+            preset: ViewPreset::Left, zh: "左", en: "L", normal: Vec3::NEG_X,
+            corners: [Vec3::new(-1.0, 1.0, -1.0), Vec3::new(-1.0, -1.0, -1.0), Vec3::new(-1.0, -1.0, 1.0), Vec3::new(-1.0, 1.0, 1.0)],
+        },
+    ];
+
+    let mut visible = Vec::new();
+    for f in &faces {
+        if f.normal.dot(forward) >= -0.02 {
+            continue;
+        }
+        let mut pts = Vec::with_capacity(4);
+        let mut depth_sum = 0.0;
+        let mut c2 = Vec2::ZERO;
+        for &v in &f.corners {
+            let (pt, d) = project(v * 0.66);
+            pts.push(pt);
+            depth_sum += d;
+            c2 += pt.to_vec2();
+        }
+        visible.push((depth_sum * 0.25, f, pts, (c2 * 0.25).to_pos2()));
+    }
+    visible.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let hover_pos = resp.hover_pos();
+    let mut hovered_preset = None;
+    for (_, f, pts, _) in visible.iter().rev() {
+        if let Some(hp) = hover_pos {
+            if point_in_quad(hp, pts) {
+                hovered_preset = Some(f.preset);
+                break;
+            }
+        }
+    }
+
+    for (_, f, pts, fc) in &visible {
+        let is_hov = hovered_preset == Some(f.preset);
+        let shade = (-f.normal.dot(forward)).clamp(0.2, 1.0) * 0.28 + 0.72;
+        let fill = if is_hov {
+            p.accent_soft
+        } else if p.dark {
+            let v = (44.0 * shade) as u8;
+            Color32::from_rgb(v, v + 6, v + 16)
+        } else {
+            let v = (248.0 * shade) as u8;
+            Color32::from_rgb(v.saturating_sub(4), v, v.saturating_add(4))
+        };
+        let stroke = Stroke::new(1.1, if is_hov { p.accent } else { p.border_strong });
+        painter.add(egui::Shape::convex_polygon(pts.clone(), fill, stroke));
+        painter.text(
+            *fc,
+            egui::Align2::CENTER_CENTER,
+            if en { f.en } else { f.zh },
+            FontId::proportional(11.5),
+            if is_hov { p.accent_text } else { p.text_primary },
+        );
+    }
+
+    // 左下角 XYZ 坐标系
+    let axis_origin = Pos2::new(viewport_rect.min.x + 36.0, viewport_rect.max.y - 36.0);
+    let axis_len = 22.0;
+    for (dir, name, col) in [
+        (Vec3::X, "X", Color32::from_rgb(239, 68, 68)),
+        (Vec3::Y, "Y", Color32::from_rgb(34, 197, 94)),
+        (Vec3::Z, "Z", Color32::from_rgb(59, 130, 246)),
+    ] {
+        let tip = Pos2::new(
+            axis_origin.x + dir.dot(right) * axis_len,
+            axis_origin.y - dir.dot(up) * axis_len,
+        );
+        painter.line_segment([axis_origin, tip], Stroke::new(1.8, col));
+        let lbl = Pos2::new(
+            axis_origin.x + dir.dot(right) * (axis_len + 9.0),
+            axis_origin.y - dir.dot(up) * (axis_len + 9.0),
+        );
+        painter.text(lbl, egui::Align2::CENTER_CENTER, name, FontId::monospace(10.0), col);
+    }
+
+    // ISO 复位微钮
+    let iso_rect = Rect::from_center_size(
+        Pos2::new(cube_box.max.x - 14.0, cube_box.max.y + 4.0),
+        Vec2::new(30.0, 18.0),
+    );
+    let iso_resp = ui.interact(iso_rect, ui.id().with("zencad_viewcube_iso"), Sense::click());
+    painter.rect_filled(
+        iso_rect,
+        egui::CornerRadius::same(5),
+        if iso_resp.hovered() { p.accent_soft } else { p.surface_elevated },
+    );
+    painter.rect_stroke(
+        iso_rect,
+        egui::CornerRadius::same(5),
+        Stroke::new(1.0, if iso_resp.hovered() { p.accent } else { p.border_strong }),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        iso_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "ISO",
+        FontId::monospace(9.5),
+        if iso_resp.hovered() { p.accent_text } else { p.text_secondary },
+    );
+
+    if iso_resp.clicked() {
+        return Some(ViewPreset::Iso);
+    }
+    if resp.clicked() {
+        return hovered_preset;
+    }
+    None
+}
+
+fn point_in_quad(pt: Pos2, quad: &[Pos2]) -> bool {
+    if quad.len() != 4 {
+        return false;
+    }
+    let mut pos = 0;
+    let mut neg = 0;
+    for i in 0..4 {
+        let a = quad[i];
+        let b = quad[(i + 1) % 4];
+        if (b.x - a.x) * (pt.y - a.y) - (b.y - a.y) * (pt.x - a.x) >= 0.0 {
+            pos += 1;
+        } else {
+            neg += 1;
+        }
+    }
+    pos == 4 || neg == 4
+}

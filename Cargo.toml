@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/cad-core",
-    "crates/cad-render",
-    "crates/cad-export",
-    "crates/cad-app",
+    "crates/zencad-2d",
+    "crates/zencad-3d",
+    "crates/zencad-render",
+    "crates/zencad-app",
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "1.0.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/alaonx/ZenCAD"
@@ -20,8 +20,11 @@ strip = true
 opt-level = "z"
 panic = "abort"
 
-# 几何与 DWG 解析核心保持最高运行速度，其余 GUI 与胶水层极限压缩体积
-[profile.release.package.cad-core]
+# 几何建模、2D DWG/DXF 解析与 3D 空间加速保持最高运行性能，其余 GUI 层压缩体积
+[profile.release.package.zencad-2d]
+opt-level = 3
+
+[profile.release.package.zencad-3d]
 opt-level = 3
 
 [profile.release.package.acadrust]

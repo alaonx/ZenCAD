@@ -1,0 +1,21 @@
+[package]
+name = "zencad-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "zencad"
+path = "src/main.rs"
+
+[dependencies]
+zencad-2d = { path = "../zencad-2d" }
+zencad-3d = { path = "../zencad-3d" }
+zencad-render = { path = "../zencad-render" }
+glam = "0.30"
+eframe = { version = "0.35.0", default-features = false, features = ["wgpu_no_default_features", "default_fonts"] }
+rfd = "0.18"
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
