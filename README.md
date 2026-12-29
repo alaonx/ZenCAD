@@ -5,6 +5,10 @@
 <h1 align="center">ZenCAD</h1>
 
 <p align="center">
+  <strong>简体中文</strong> | <a href="README_EN.md">English</a>
+</p>
+
+<p align="center">
   <strong>旗舰轻量级完整 2D + 3D 创建与编辑 CAD（DWG / DXF / STEP / IGES / STL / OBJ / 3MF / glTF / PDF）</strong>
 </p>
 
